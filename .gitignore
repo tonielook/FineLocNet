@@ -1,0 +1,14 @@
+.venv/
+.local/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+outputs/
+projects/
+core
+core.*
+_finelocnet_results/

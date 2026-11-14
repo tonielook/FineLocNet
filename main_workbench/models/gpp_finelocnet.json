@@ -1,0 +1,32 @@
+{
+  "configuration": {
+    "H": 176,
+    "W": 176,
+    "zmin": -30,
+    "zmax": 30,
+    "clear_dist": 1,
+    "D": 60,
+    "scaling_factor": 800,
+    "upsampling_factor": 1,
+    "model_use": "FineLocNet",
+    "weight": "1000_100",
+    "extra_loss": "mse3d_offset",
+    "klnc_a": 1000.0,
+    "absolute_coords": true,
+    "postpro": true,
+    "postpro_thresh": 0.0,
+    "postpro_radius": 6,
+    "postpro_z_radius": 6,
+    "postpro_edge_width": 1,
+    "postpro_rel_thresh": 0.05,
+    "input_normalization": null
+  },
+  "weight_sha256": "6fc4985b9f71d277b2422cbc5c5a479290a20a4e079bbbbab3ce504143d03bd8",
+  "model": "FineLocNet GPP subpixel localizer",
+  "source_checkpoint_sha256": "7641a25b72fecf35daca01567beccce349b8e057d27fe146a52e60b780a91f23",
+  "source_training_date": "2026-09-20",
+  "source_epoch": 198,
+  "tensor_count": 87,
+  "tensor_elements": 365316,
+  "coordinate_convention": "absolute ROI-local XY; calibrated axial grid; stitching multiplies XYZ by acquisition pixel_size_nm"
+}
