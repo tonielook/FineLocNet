@@ -16,15 +16,15 @@ python finelocnet_workbench.py
 ## Input videos
 
 Use single- or two-channel TIFF time series with axes `TYX`, `TCYX` or `CTYX`.
-The [example videos](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing)
-include **lac_live_03 (non-IR)** for inference.
+Download examples from **Inference Example** in the
+[Google Drive dataset](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing).
 Keep target videos together in one folder.
 
 ## Inference and review
 
 1. Click **Choose new data folder...**, select your videos and use the included
    **Pretrained GPP model**. To use a trained model, select it from the model list.
-2. In **1. Video settings**, assign the **Object channel** and optional
+2. In **1. Video settings**, assign the **Object channel** and
    **Cell reference**. Enter the XY pixel size in nm and frame interval in seconds
    from acquisition records, then click **Confirm and save**.
 3. In **2. Object ROIs**, click **Detect ROIs** and inspect the 176 x 176-pixel
@@ -37,9 +37,9 @@ Keep target videos together in one folder.
 6. Export an HTML report for the current video or open **Ensemble report** for
    the selected videos.
 
-For two-channel videos, assign separate object and cell channels. Single-channel
-videos can use their sole channel as the reference, with tracked DNA spots masked
-using surrounding background. Choose **None** for absolute analysis alone.
+Cell registration supports single- and dual-channel videos.
+Select the **Cell reference** in **Video settings**.
+For a shared single-channel reference, tracked DNA spots are masked using surrounding background.
 Registration corrects XY while preserving inferred Z. Review its scores and overlays.
 
 Use **Re-track this video** to apply updated tracking settings and **Re-register**

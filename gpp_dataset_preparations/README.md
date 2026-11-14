@@ -14,8 +14,8 @@ python gpp_dataset_preparations.py
 
 Place at least two single-channel, grayscale TIFF z-stacks in one input folder.
 Use the same number of z planes across fields and images at least 704 x 704 pixels.
-The [example videos](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing)
-include fixed-cell **F04 and F25**. F04 contains 121 planes with axes `ZYX`.
+Download examples from **Training Example** in the
+[Google Drive dataset](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing).
 
 ## Prepare a dataset
 
@@ -37,7 +37,7 @@ The eight stages follow the preparation workflow:
 | 5 · Z correction | Fit each ROI to the reference and correct its axial origin. |
 | 6 · Final filter | Review final labels and adjust middle frames. |
 | 7 · Spatial review | Inspect the all-field overlay and save quick decisions. |
-| 8 · Dataset output | Assign whole fields to Train/Test and export the dataset. |
+| 8 · Dataset output | Assign TIFFs to Train/Test and export the dataset. |
 
 Use **Preview parameters** to inspect temporary results and **Run & Next** to save
 a stage. **Run following steps** updates downstream results.
@@ -68,8 +68,9 @@ After changing final decisions, export again in stage 8.
 
 ## Export and training
 
-Assign each field to **Train** or **Test** in stage 8. The default test allocation
-is **10% of fields**; both splits require accepted final labels.
+In stage 8, assign different TIFFs to **Train** and **Test**.
+Each group needs at least one accepted object.
+The default test allocation is **10% of TIFFs with accepted labels**.
 Click **Export all train/test** and copy the **FineLocNet GT folder** path.
 
 The exported dataset is saved at:

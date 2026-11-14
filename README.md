@@ -1,7 +1,7 @@
 # GPP and FineLocNet
 
-Two associated softwares: **FineLocNet Workbench** for inference/training and
-**GPP Dataset Preparations** for labelled dataset preparation.
+Two associated softwares: **FineLocNet Workbench** for training, inference and
+analysis, and **GPP Dataset Preparations** for preparing labelled datasets.
 
 ## 1. Install
 
@@ -14,10 +14,16 @@ python -m pip install -r requirements.txt
 
 ## 2. Run
 
-**[Download the three example TIFFs from Google Drive](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing):**
-**lac_live_03 (non-IR)** for inference; fixed-cell **F04 and F25** for dataset
-preparation. Keep live-cell videos and fixed-cell z-stacks in separate local
-folders. Additional inputs should follow the corresponding example's format.
+Download the example TIFFs from [Google Drive](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing).
+The folders are organized as:
+
+```text
+FineLocNet Dataset Example/
+  Inference Example/
+  Training Example/
+```
+
+Use these examples to prepare additional videos in the same format.
 
 ### 2.1 Infer with the included GPP model
 
@@ -25,12 +31,15 @@ folders. Additional inputs should follow the corresponding example's format.
 python finelocnet_workbench.py
 ```
 
-Choose the folder containing **lac_live_03 (non-IR)** or your target videos.
-Keep **Pretrained GPP model** selected, confirm channels and acquisition
-calibration, **Detect ROIs**, then **Run inference + analysis**.
+Open **Inference Example** or a folder containing your target videos.
+Keep **Pretrained GPP model** selected. In **Video settings**, select the
+**Object channel** and **Cell reference**, enter the pixel size and frame interval,
+then click **Confirm and save**.
+Click **Detect ROIs**, then **Run inference + analysis**.
+Cell registration supports both single- and dual-channel videos.
 Results are saved in `<video-folder>/_finelocnet_results/`.
-Single-channel videos can use **Cell reference: None** for absolute analysis,
-or their sole channel for registration with tracked DNA spots masked.
+
+![FineLocNet Workbench inference and motion analysis](./docs/images/finelocnet_workbench_inference.png)
 
 ### 2.2 Prepare a training/test dataset
 
@@ -38,26 +47,32 @@ or their sole channel for registration with tracked DNA spots masked.
 python gpp_dataset_preparations.py
 ```
 
-**Input:** fixed-cell, single-channel z-stack TIFFs, such as **F04 and F25**,
-together in one folder. Create a workspace, set axial step and pixel size,
-then **Run full pipeline**. Review labels as needed; assign whole FOVs to
-Train/Test in **8 · Dataset output**.
+**Input:** at least two fixed-cell, single-channel z-stack TIFFs in one folder.
+Use **Training Example** as a starting point.
+Create a workspace, set the axial step and pixel size from acquisition records,
+then click **Run full pipeline**. Review labels as needed.
+In **8 · Dataset output**, choose different TIFFs for **Train** and **Test**.
+Each group needs at least one accepted object.
 
-**Output:** `workspace/stages/08_dataset_<timestamp>/gt_dataset/`, containing
-`data_train/`, `data_test/`, MAT images, labels and provenance. Stage 8 shows the
-**FineLocNet GT dataset folder** with **Copy path**. Both splits require
-accepted labels from different FOVs. Live-cell time-lapse TIFFs are not inputs
-to this preparation workflow.
+**Output:** a ground-truth (GT) dataset at
+`workspace/stages/08_dataset_<timestamp>/gt_dataset/`, containing
+`data_train/`, `data_test/`, MAT images, labels and source metadata.
+Click **Copy path** in stage 8 to copy the dataset folder location.
+
+![GPP Dataset Preparations final label review](./docs/images/gpp_dataset_preparations.png)
 
 ### 2.3 Train a new model
 
-Launch `python finelocnet_workbench.py`, open **Training**, and select the GT
-folder from 2.2. Choose **GT directly (no added noise)**, preview the examples,
-then **Train a new network**. For optional **GT + adaptive Gaussian noise**,
-first select target videos and review their ROIs in Inference.
+Open **FineLocNet Workbench**, select **Training** and choose the exported
+dataset from 2.2 as **GT folder**.
+Choose **GT directly**, preview the examples, then click **Train a new network**.
+For **GT + adaptive Gaussian noise**, first select target videos and review their
+ROIs in **Inference**.
 
-Both methods train from random weights and save results beside the GT folder.
-After successful held-out evaluation, the new model is selected for inference.
+Both methods start from random weights and save results beside the GT folder.
+After successful evaluation on the test dataset, the trained model is selected for inference.
+
+![FineLocNet Workbench adaptive-noise training preview](./docs/images/finelocnet_workbench_training.png)
 
 For detailed guidance: [Workbench guide](./main_workbench/README.md) |
 [Dataset preparation guide](./gpp_dataset_preparations/README.md).
