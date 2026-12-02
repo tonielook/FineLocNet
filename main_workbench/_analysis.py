@@ -14,9 +14,6 @@ def save_tracks_and_msd(
     method = tk.pop("method", "cluster")
     px_nm = float(acq.pixel_size_nm)
     meta = vr.load_meta()
-    n_frames = int(meta.get("n_frames", 0)) or None
-    gap_fill = bool(tk.pop("gap_fill", False))
-    extend_full = bool(tk.pop("extend_full", False))
     if method != "cluster":
         raise ValueError("FineLocNet Workbench supports DBSCAN tracking only.")
     eps_px = float(tk.pop("eps_px", 12.0))
@@ -30,9 +27,7 @@ def save_tracks_and_msd(
         detections,
         time_interval=acq.frame_interval_s,
         coord_cols=("x_nm", "y_nm", "z_nm"),
-        gap_fill=gap_fill,
-        extend_full=extend_full,
-        n_frames=n_frames,
+        n_frames=vr.n_frames,
         **params,
     )
     tracks.to_csv(vr.tracks_path, index=False)
@@ -65,8 +60,7 @@ def save_cleaned_tracks(
     vr: "VideoResult",
     tracks: pd.DataFrame,
     acq: Acquisition,
-    gap_fill: bool = False,
-    extend_full: bool = False,
+    fill_tracks: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[int, pd.DataFrame], pd.DataFrame]:
     """Persist a manually edited (cleansed) track table and recompute its MSD.
 
@@ -75,21 +69,15 @@ def save_cleaned_tracks(
     ``tracks.csv`` and per-track + average MSD CSVs are regenerated so reloading
     the video shows the cleansed result.
 
-    When ``gap_fill`` is set, frames missing inside each track's span are filled
-    by linear interpolation (and, with ``extend_full``, every track is stretched
-    to all ``n_frames`` by holding its endpoints) before MSD is computed -- the
-    same processing the Re-track button applies.  This lets a removed outlier be
-    replaced by an interpolated point instead of leaving a hole.
-
-    Returns ``(tracks, msd_dict, avg_msd)`` (the possibly gap-filled tracks).
+    MSD always uses full-video tracks. Only the explicit ``fill_tracks`` action
+    also writes those positions into the editable trajectory.
     """
     tracks = tracks.sort_values(["id", "frame"]).reset_index(drop=True)
-    if gap_fill and (not tracks.empty):
-        meta = vr.load_meta()
-        n_frames = int(meta.get("n_frames", 0)) or None
-        tracks = fill_track_gaps(tracks, n_frames=n_frames, extend=extend_full)
+    msd_tracks = fill_track_gaps(tracks, vr.n_frames)
+    if fill_tracks:
+        tracks = msd_tracks
     tracks.to_csv(vr.tracks_path, index=False)
-    msd_dict = msd_per_track(tracks, acq.frame_interval_s)
+    msd_dict = msd_per_track(msd_tracks, acq.frame_interval_s)
     avg = average_msd(msd_dict)
     vr.msd_dir.mkdir(parents=True, exist_ok=True)
     for f in vr.msd_dir.glob("*.csv"):
@@ -113,12 +101,29 @@ def save_cleaned_tracks(
     return (tracks, msd_dict, avg)
 
 
-def load_msd(vr: "VideoResult") -> Tuple[Dict[int, pd.DataFrame], pd.DataFrame]:
+def load_msd(
+    vr: "VideoResult", tracks: pd.DataFrame
+) -> Tuple[Dict[int, pd.DataFrame], pd.DataFrame]:
     """Load saved per-track and average MSD CSVs."""
     msd_dict: Dict[int, pd.DataFrame] = {}
     if vr.msd_dir.exists():
         for f in sorted(vr.msd_dir.glob("msd_track_*.csv")):
             trk_id = int(f.stem.split("_")[-1])
             msd_dict[trk_id] = pd.read_csv(f)
-    avg = pd.read_csv(vr.avg_msd_path) if vr.avg_msd_path.exists() else pd.DataFrame()
+    if not tracks.empty and (
+        set(msd_dict) != set(tracks["id"])
+        or any(
+            len(curve) != vr.n_frames - 1 or "lag_frames" not in curve
+            for curve in msd_dict.values()
+        )
+    ):
+        msd_dict = msd_per_track(
+            fill_track_gaps(tracks, vr.n_frames), float(vr.load_meta()["frame_interval_s"])
+        )
+        return msd_dict, average_msd(msd_dict)
+    avg = (
+        pd.read_csv(vr.avg_msd_path)
+        if vr.avg_msd_path.exists()
+        else average_msd(msd_dict)
+    )
     return (msd_dict, avg)

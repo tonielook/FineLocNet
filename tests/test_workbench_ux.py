@@ -4,6 +4,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -39,7 +41,9 @@ from main_workbench.runtime.runner import train
 from main_workbench.storage import Acquisition, VideoResult
 from main_workbench.roi import Roi, detect_beads_smap
 from main_workbench.viewer import RegistrationSettingsDialog
-from main_workbench import pipeline
+from main_workbench import modality, pipeline
+from main_workbench.project import Project
+from main_workbench.view_data import VideoReader
 
 
 class WorkbenchUXTest(unittest.TestCase):
@@ -57,7 +61,21 @@ class WorkbenchUXTest(unittest.TestCase):
             str(self.root / "prefs.ini"), QtCore.QSettings.IniFormat
         )
         self.window = MainWindow(settings=self.settings)
-        self.addCleanup(self.window.close)
+        self.addCleanup(self.close_window, self.window)
+
+    def wait_for_video(self, window=None):
+        window = self.window if window is None else window
+        deadline = time.monotonic() + 10
+        while window._video_worker is not None or window._pending_video is not None:
+            self.application.processEvents()
+            self.assertLess(time.monotonic(), deadline, "Video reader did not finish")
+            time.sleep(0.005)
+        self.assertFalse(window._video_loading)
+
+    def close_window(self, window):
+        if not window.close():
+            self.wait_for_video(window)
+            window.close()
 
     def gt_dataset(self):
         source = self.root / "gt"
@@ -89,7 +107,249 @@ class WorkbenchUXTest(unittest.TestCase):
             metadata={"axes": "TYX"},
         )
         self.window.open_data_folder(folder)
+        self.wait_for_video()
         return self.window.cur_vr
+
+    def switching_videos(self):
+        folder = self.root / "switching"
+        folder.mkdir()
+        for index, name in enumerate(("a.tif", "b.tif", "c.tif"), start=1):
+            tifffile.imwrite(
+                folder / name,
+                np.full((3, 192, 192), index * 100, dtype=np.uint16),
+                metadata={"axes": "TYX"},
+                photometric="minisblack",
+                compression="deflate",
+            )
+        self.window.open_data_folder(folder)
+        self.wait_for_video()
+        return folder
+
+    def test_video_switch_is_responsive_and_discards_obsolete_successes_and_errors(self):
+        self.switching_videos()
+        for obsolete_fails in (False, True):
+            with self.subTest(obsolete_fails=obsolete_fails):
+                self.window.video_table.selectRow(0)
+                self.wait_for_video()
+                entered, release = threading.Event(), threading.Event()
+                self.addCleanup(release.set)
+                read = self.window._video_reader.read
+
+                def slow_read(result, progress, cancelled):
+                    if result.video_path.name == "b.tif":
+                        entered.set()
+                        if not release.wait(3):
+                            raise RuntimeError("Test reader was not released")
+                        if obsolete_fails:
+                            raise OSError("Obsolete video read failed")
+                        return read(result, progress, lambda: False)
+                    return read(result, progress, cancelled)
+
+                beats = []
+                heartbeat = QtCore.QTimer()
+                heartbeat.setInterval(5)
+                heartbeat.timeout.connect(lambda: beats.append(True))
+                with (
+                    mock.patch.object(
+                        self.window._video_reader, "read", side_effect=slow_read
+                    ),
+                    mock.patch.object(self.window, "_show_error") as errors,
+                    mock.patch.object(
+                        self.window, "_apply_video", wraps=self.window._apply_video
+                    ) as applied,
+                ):
+                    try:
+                        started = time.monotonic()
+                        self.window.video_table.selectRow(1)
+                        self.assertLess(time.monotonic() - started, 0.2)
+                        deadline = time.monotonic() + 2
+                        while not entered.is_set() and time.monotonic() < deadline:
+                            self.application.processEvents()
+                            time.sleep(0.005)
+                        self.assertTrue(entered.is_set())
+                        heartbeat.start()
+                        self.window.video_table.selectRow(2)
+                        self.assertFalse(self.window.video_widget.isEnabled())
+                        self.assertFalse(self.window.setup_group.isEnabled())
+                        with self.assertRaisesRegex(ValueError, "finish loading"):
+                            self.window._require_current()
+                        deadline = time.monotonic() + 0.12
+                        while time.monotonic() < deadline:
+                            self.application.processEvents()
+                            time.sleep(0.005)
+                        self.assertGreaterEqual(len(beats), 5)
+                    finally:
+                        heartbeat.stop()
+                        release.set()
+                    self.wait_for_video()
+                    errors.assert_not_called()
+                    applied.assert_called_once()
+                    self.assertEqual(self.window.cur_vr.video_path.name, "c.tif")
+                    np.testing.assert_array_equal(self.window.video_widget.stack, 300)
+                    self.assertTrue(self.window.video_widget.isEnabled())
+                    self.assertTrue(self.window.setup_group.isEnabled())
+
+    def test_failed_video_load_clears_previous_results_and_reports_the_error(self):
+        self.switching_videos()
+        with (
+            mock.patch.object(
+                self.window._video_reader, "read", side_effect=OSError("Cannot read TIFF")
+            ),
+            mock.patch.object(self.window, "_show_error") as errors,
+        ):
+            self.window.video_table.selectRow(1)
+            self.wait_for_video()
+        self.assertIn("Cannot read TIFF", errors.call_args.args[0])
+        self.assertIsNone(self.window.cur_vr)
+        self.assertIsNone(self.window.video_widget.stack)
+        self.assertTrue(self.window.tracks.empty)
+        self.assertFalse(self.window.export_video_button.isEnabled())
+
+    def test_closing_during_video_load_waits_for_the_reader(self):
+        self.switching_videos()
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        read = self.window._video_reader.read
+
+        def slow_read(result, progress, cancelled):
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError("Test reader was not released")
+            return read(result, progress, cancelled)
+
+        with mock.patch.object(self.window._video_reader, "read", side_effect=slow_read):
+            try:
+                self.window.video_table.selectRow(1)
+                deadline = time.monotonic() + 2
+                while not entered.is_set() and time.monotonic() < deadline:
+                    self.application.processEvents()
+                    time.sleep(0.005)
+                self.assertTrue(entered.is_set())
+                self.assertFalse(self.window.close())
+                self.assertTrue(self.window._closing)
+                self.assertIsNotNone(self.window._video_worker)
+            finally:
+                release.set()
+            self.wait_for_video()
+            self.application.processEvents()
+        self.assertTrue(self.window.video_widget._shutting_down)
+
+    def test_video_cache_refreshes_source_roles_and_results_and_bounds_memory(self):
+        folder = self.switching_videos()
+        project = self.window.project
+        result = project.result(folder / "a.tif")
+        reader = VideoReader()
+
+        def load(result):
+            return reader.read(result, lambda text: None, lambda: False)
+
+        with mock.patch.object(modality, "_open_array", wraps=modality._open_array) as opened:
+            first = load(result)
+            metadata = result.load_meta()
+            metadata["msd_fixed_alpha"] = 0.75
+            result.save_meta(metadata)
+            refreshed = load(result)
+            self.assertIs(refreshed.stack, first.stack)
+            self.assertEqual(refreshed.metadata["msd_fixed_alpha"], 0.75)
+            self.assertEqual(opened.call_count, 1)
+            tifffile.imwrite(
+                result.video_path, np.full((3, 192, 192), 42, dtype=np.uint16),
+                metadata={"axes": "TYX"}, photometric="minisblack", compression="deflate",
+            )
+            np.testing.assert_array_equal(load(result).stack, 42)
+            self.assertEqual(opened.call_count, 2)
+            project.videos[str(result.video_path)].cell_channel = 0
+            shared = project.result(result.video_path)
+            data = load(shared)
+            self.assertIs(data.stack, data.cell_stack)
+            self.assertEqual(opened.call_count, 3)
+            load(project.result(folder / "b.tif"))
+            load(project.result(folder / "c.tif"))
+            load(shared)
+            self.assertEqual(opened.call_count, 6)
+            reader = VideoReader(max_cache_bytes=1)
+            load(shared)
+            load(shared)
+            self.assertEqual(opened.call_count, 8)
+
+    def test_dual_channel_preview_decodes_once_and_reuses_prepared_limits(self):
+        folder = self.root / "dual-preview"
+        folder.mkdir()
+        path = folder / "dual.tif"
+        stack = np.stack(
+            [np.full((3, 192, 192), value, dtype=np.uint16) for value in (20, 200)],
+            axis=1,
+        )
+        tifffile.imwrite(
+            path, stack, metadata={"axes": "TCYX"},
+            photometric="minisblack", compression="deflate",
+        )
+        project = Project(self.root / "results")
+        project.add_video(path)
+        with (
+            mock.patch.object(modality, "_open_array", wraps=modality._open_array) as opened,
+            mock.patch.object(
+                self.window.video_widget, "_display_frame",
+                wraps=self.window.video_widget._display_frame,
+            ) as displayed,
+            mock.patch.object(
+                self.window.video_widget, "_sample_limits",
+                side_effect=AssertionError("Contrast sampling ran on the GUI thread"),
+            ),
+        ):
+            self.window._open_workspace(project)
+            self.wait_for_video()
+            self.window.video_table.setCurrentCell(0, 1)
+            self.wait_for_video()
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(displayed.call_count, 1)
+        np.testing.assert_array_equal(self.window.video_widget.dna_stack, 200)
+        np.testing.assert_array_equal(self.window.video_widget.cell_stack, 20)
+
+    def test_roi_gamma_adjusts_both_previews_without_changing_results_and_resets(self):
+        folder = self.root / "contrast"
+        folder.mkdir()
+        frame = np.broadcast_to(np.arange(192, dtype=np.uint16), (192, 192))
+        stack = np.broadcast_to(np.stack((2 * frame, frame)), (3, 2, 192, 192))
+        tifffile.imwrite(
+            folder / "contrast.tif",
+            stack,
+            metadata={"axes": "TCYX"},
+            photometric="minisblack",
+        )
+        shutil.copyfile(folder / "contrast.tif", folder / "second.tif")
+        self.window.open_data_folder(folder)
+        self.wait_for_video()
+        self.window.resize(1440, 900)
+        self.window.show()
+        viewer = self.window.video_widget
+        merged = viewer.channel_combo.findData("merged")
+        viewer.channel_combo.setCurrentIndex(merged)
+        original = np.array(viewer.ax_raw.images[0].get_array())
+        metadata = self.window.cur_vr.load_meta()
+        self.application.processEvents()
+        self.assertTrue(self.window.gamma_reset_button.isVisible())
+        self.window.gamma_slider.setValue(20)
+        self.assertEqual(self.window.gamma_value.text(), "2.0")
+        adjusted = np.array(viewer.ax_raw.images[0].get_array())
+        self.assertGreater(adjusted[50, 55, 0], original[50, 55, 0])
+        self.assertGreater(adjusted[50, 55, 1], original[50, 55, 1])
+        np.testing.assert_array_equal(adjusted, viewer.ax_ovl.images[0].get_array())
+
+        self.window.load_row(0)
+        self.wait_for_video()
+        viewer.channel_combo.setCurrentIndex(merged)
+        np.testing.assert_array_equal(adjusted, viewer.ax_raw.images[0].get_array())
+        self.assertEqual(self.window.cur_vr.load_meta(), metadata)
+        np.testing.assert_array_equal(viewer.dna_stack, stack[:, 1])
+        self.window.gamma_reset_button.click()
+        self.assertEqual(self.window.gamma_value.text(), "1.0")
+        np.testing.assert_array_equal(original, viewer.ax_raw.images[0].get_array())
+        np.testing.assert_array_equal(original, viewer.ax_ovl.images[0].get_array())
+        self.window.gamma_slider.setValue(20)
+        self.window.video_table.selectRow(1)
+        self.wait_for_video()
+        self.assertEqual(self.window.gamma_value.text(), "1.0")
 
     def model_copy(self, name="other-model"):
         path = self.root / f"{name}.pt"
@@ -359,21 +619,22 @@ class WorkbenchUXTest(unittest.TestCase):
         self,
     ):
         self.assertEqual(self.window.pixel_spin.value(), 78)
-        self.assertEqual(self.window.roi_cutoff_spin.value(), 3)
+        self.assertEqual(self.window.roi_cutoff_value.text(), "10.00")
         self.assertEqual(Acquisition().pixel_size_nm, 78)
         self.assertEqual(
-            inspect.signature(pipeline.detect_rois).parameters["cutoff"].default, 3
+            inspect.signature(pipeline.detect_rois).parameters["cutoff"].default, 10
         )
         self.assertEqual(
-            inspect.signature(detect_beads_smap).parameters["cutoff_rel"].default, 3
+            inspect.signature(detect_beads_smap).parameters["cutoff_rel"].default, 10
         )
         self.assertEqual(
             inspect.signature(VideoResult.prepare_data_test)
             .parameters["roi_cutoff_rel"]
             .default,
-            3,
+            10,
         )
         result = self.target()
+        self.assertEqual(self.window.roi_cutoff_value.text(), "10.00")
         settings = self.window.project.videos[str(result.video_path)]
         self.assertEqual(settings.pixel_size_nm, 78)
         self.assertFalse(settings.roles_confirmed)
@@ -390,8 +651,9 @@ class WorkbenchUXTest(unittest.TestCase):
         self.window.project.registration_options = {"transform_model": "translation"}
         self.window.project.save()
         self.window.open_data_folder(result.video_path.parent)
+        self.wait_for_video()
         self.assertEqual(self.window.pixel_spin.value(), 92)
-        self.assertEqual(self.window.roi_cutoff_spin.value(), 1.7)
+        self.assertEqual(self.window.roi_cutoff_value.text(), "1.70")
         self.assertEqual(
             pipeline.get_registration_options()["transform_model"], "translation"
         )
@@ -420,6 +682,7 @@ class WorkbenchUXTest(unittest.TestCase):
         self.window.cell_combo.setCurrentIndex(self.window.cell_combo.findData(0))
         self.window.interval_spin.setValue(0.5)
         self.window.save_setup()
+        self.wait_for_video()
         settings = self.window.project.videos[str(result.video_path)]
         settings.validate()
         self.assertEqual(settings.cell_channel, 0)
@@ -438,6 +701,7 @@ class WorkbenchUXTest(unittest.TestCase):
             "Shared-image", self.window.video_widget.channel_combo.itemText(2)
         )
         self.window.open_data_folder(result.video_path.parent)
+        self.wait_for_video()
         self.assertEqual(self.window.cell_combo.currentData(), 0)
         self.window.tracks = pd.DataFrame(
             [dict(frame=1, id=1, x=100.0, y=100.0, z=0.0)]
@@ -453,6 +717,7 @@ class WorkbenchUXTest(unittest.TestCase):
         register.assert_called_once()
         self.window.cell_combo.setCurrentIndex(0)
         self.window.save_setup()
+        self.wait_for_video()
         self.assertIsNone(self.window.cur_vr.modality.cell_channel)
         with mock.patch.object(self.window, "_start_job") as start:
             with self.assertRaisesRegex(ValueError, "Choose a Cell reference"):
@@ -469,6 +734,7 @@ class WorkbenchUXTest(unittest.TestCase):
             metadata={"axes": "TCYX"},
         )
         self.window.open_data_folder(folder)
+        self.wait_for_video()
         self.assertEqual(self.window.dna_combo.currentData(), 1)
         self.assertEqual(self.window.cell_combo.currentData(), 0)
         self.assertTrue(self.window.cell_combo.isEnabled())
@@ -479,6 +745,7 @@ class WorkbenchUXTest(unittest.TestCase):
         self.window.cell_combo.setCurrentIndex(self.window.cell_combo.findData(1))
         self.window.interval_spin.setValue(0.5)
         self.window.save_setup()
+        self.wait_for_video()
         result = self.window.cur_vr
         self.assertTrue(result.modality.is_dual_channel)
         self.assertEqual(result.modality.dna_channel, 0)
@@ -491,11 +758,13 @@ class WorkbenchUXTest(unittest.TestCase):
         self.assertTrue(self.window.cell_combo.isEnabled())
         self.assertIsNone(self.window.cell_combo.currentData())
         self.window.open_data_folder(folder)
+        self.wait_for_video()
         self.assertEqual(self.window.dna_combo.currentData(), 0)
         self.assertEqual(self.window.cell_combo.currentData(), 1)
         self.assertTrue(self.window.cell_combo.isEnabled())
         self.window.cell_combo.setCurrentIndex(0)
         self.window.save_setup()
+        self.wait_for_video()
         self.assertFalse(self.window.video_widget.registration_run_button.isEnabled())
         self.assertFalse(
             self.window.video_widget.registration_settings_button.isEnabled()
@@ -506,6 +775,7 @@ class WorkbenchUXTest(unittest.TestCase):
         self.window.cell_combo.setCurrentIndex(self.window.cell_combo.findData(0))
         self.window.interval_spin.setValue(0.5)
         self.window.save_setup()
+        self.wait_for_video()
         options = pipeline.get_registration_options()
         dialog = RegistrationSettingsDialog(self.window, shared_reference=True)
         self.addCleanup(dialog.close)
@@ -519,6 +789,7 @@ class WorkbenchUXTest(unittest.TestCase):
         self.assertGreater(selected["dna_mask_radius_px"], 0)
         self.assertFalse(dialog.disagreement_spin.isEnabled())
         self.window.open_data_folder(result.video_path.parent)
+        self.wait_for_video()
         self.assertEqual(self.window.cell_combo.currentData(), 0)
 
     def test_inference_sidebar_follows_numbered_workflow_and_keeps_roi_controls_out_of_preview(
@@ -545,9 +816,11 @@ class WorkbenchUXTest(unittest.TestCase):
         self.assertTrue(window.processing_settings_button.text().startswith("3. "))
         self.assertTrue(window.dbscan_settings_button.text().startswith("4. "))
         roi_controls = (
-            window.roi_cutoff_spin,
+            window.roi_cutoff_slider,
+            window.roi_cutoff_reset_button,
+            window.gamma_slider,
+            window.gamma_reset_button,
             window.detect_button,
-            window.video_widget.roi_inspect_button,
             window.video_widget.roi_move_button,
             window.video_widget.roi_add_button,
             window.video_widget.roi_remove_button,
@@ -559,16 +832,31 @@ class WorkbenchUXTest(unittest.TestCase):
             window.resize(width, height)
             self.application.processEvents()
             self.assertEqual(window.inference_scroll.horizontalScrollBar().maximum(), 0)
+            self.assertGreaterEqual(window.roi_cutoff_slider.width(), 100)
+            self.assertGreaterEqual(window.gamma_slider.width(), 100)
             for control in roi_controls:
                 self.assertLessEqual(
                     control.geometry().right(), control.parentWidget().width()
                 )
-            self.assertLess(
-                window.video_widget.roi_inspect_button.mapTo(
-                    panel, QtCore.QPoint()
-                ).y(),
-                window.processing_settings_button.mapTo(panel, QtCore.QPoint()).y(),
-            )
+            gamma = window.gamma_slider.geometry()
+            cutoff = window.roi_cutoff_slider.geometry()
+            detect = window.detect_button.geometry()
+            self.assertLess(gamma.top(), cutoff.top())
+            self.assertLess(cutoff.top(), detect.top())
+            for slider, reset in (
+                (gamma, window.gamma_reset_button.geometry()),
+                (cutoff, window.roi_cutoff_reset_button.geometry()),
+            ):
+                self.assertLess(slider.right(), reset.left())
+                self.assertAlmostEqual(slider.center().y(), reset.center().y(), delta=2)
+            for tool in (
+                window.video_widget.roi_move_button,
+                window.video_widget.roi_add_button,
+                window.video_widget.roi_remove_button,
+            ):
+                self.assertAlmostEqual(
+                    detect.center().y(), tool.geometry().center().y(), delta=2
+                )
             self.assertLess(
                 window.dbscan_settings_button.mapTo(panel, QtCore.QPoint()).y(),
                 window.localize_button.mapTo(panel, QtCore.QPoint()).y(),
@@ -590,7 +878,8 @@ class WorkbenchUXTest(unittest.TestCase):
         self.assertFalse(hasattr(self.window, "use_trained_button"))
         self.assertFalse(hasattr(self.window, "open_prepared_button"))
         reopened = MainWindow(settings=self.settings)
-        self.addCleanup(reopened.close)
+        self.addCleanup(self.close_window, reopened)
+        self.wait_for_video(reopened)
         reopened.select_model_entry(reopened.model_combo.findData(str(path)))
         self.assertEqual(reopened._model_config().checkpoint_path, str(path))
 
@@ -908,7 +1197,8 @@ class WorkbenchUXTest(unittest.TestCase):
         )
         self.assertEqual(self.settings.value("lastGTFolder"), str(source))
         restored = MainWindow(settings=self.settings)
-        self.addCleanup(restored.close)
+        self.addCleanup(self.close_window, restored)
+        self.wait_for_video(restored)
         self.assertEqual(restored.source_data_edit.text(), str(source))
         self.assertEqual(restored.recent_gt_folders_combo.currentData(), str(source))
         self.window._prepared_run = self.root / "working-run"
@@ -1538,17 +1828,24 @@ class WorkbenchUXTest(unittest.TestCase):
                 image, 0.1, np.random.RandomState(0), noise_model="unsupported"
             )
 
-    def test_roi_inspect_mode_protects_boxes_and_editing_switches_overlay(self):
+    def test_clicking_an_active_roi_tool_again_exits_editing(self):
         result = self.target()
         viewer = self.window.video_widget
         event = SimpleNamespace(inaxes=viewer.ax_ovl, button=1, xdata=96.0, ydata=96.0)
+        viewer._on_mouse_press(event)
+        self.assertEqual(len(result.load_rois()), 0)
         viewer.roi_add_button.click()
         viewer._on_mouse_press(event)
         self.assertEqual(len(result.load_rois()), 1)
-        viewer.roi_inspect_button.click()
+        viewer.roi_add_button.click()
         viewer._on_mouse_press(event)
         self.assertIsNone(viewer._drag_roi)
         self.assertEqual(len(result.load_rois()), 1)
+        viewer.roi_add_button.click()
+        viewer.roi_remove_button.click()
+        self.assertFalse(viewer.roi_add_button.isChecked())
+        viewer._on_mouse_press(event)
+        self.assertEqual(len(result.load_rois()), 0)
         self.assertFalse(hasattr(self.window, "register_check"))
         self.assertFalse(hasattr(self.window, "retrack_button"))
 
@@ -1619,17 +1916,24 @@ class WorkbenchUXTest(unittest.TestCase):
                 "registration_valid": [True, False, True, True],
             }
         ).to_csv(result.relative_tracks_path, index=False)
-        curves, average = pipeline.load_relative_msd(result)
+        relative = result.load_relative_tracks()
+        curves, average = pipeline.load_relative_msd(result, relative)
         np.testing.assert_array_equal(curves[5]["time"], [3, 6, 9])
         np.testing.assert_allclose(curves[5]["MSD"], [100, 400, 900])
         self.assertFalse(average.empty)
         widget = self.window.relative_msd_widget
         widget.show_msd(
-            curves, average, selected={5}, tracks=result.load_relative_tracks()
+            curves, average, selected={5}, tracks=relative
         )
         component = widget._axis_msd_for_bead(5, "x")
         np.testing.assert_array_equal(component["time"], [3, 6, 9])
         np.testing.assert_allclose(component["MSD"], [100, 400, 900])
+        relative.loc[relative["frame"] == 4, "registration_valid"] = False
+        curves, average = pipeline.load_relative_msd(result, relative)
+        widget.show_msd(curves, average, selected={5}, tracks=relative)
+        self.assertEqual(widget.fit_start_spin.value(), 2)
+        self.assertEqual(widget.fit_end_spin.value(), 2)
+        self.assertEqual(widget._time_to_lag_frame(6), 2)
 
     def test_postprocessing_and_tracking_settings_save_independently(self):
         self.target()
@@ -1671,7 +1975,8 @@ class WorkbenchUXTest(unittest.TestCase):
         metadata["roi_cutoff_rel"] = 3.5
         result.save_meta(metadata)
         self.window.load_row(0)
-        self.assertEqual(self.window.roi_cutoff_spin.value(), 3.5)
+        self.wait_for_video()
+        self.assertEqual(self.window.roi_cutoff_value.text(), "3.50")
         jobs = []
         with mock.patch.object(
             self.window,
@@ -1694,6 +1999,94 @@ class WorkbenchUXTest(unittest.TestCase):
         confirm.assert_called_once()
         start.assert_not_called()
         self.assertEqual(len(result.load_rois()), 1)
+        with (
+            mock.patch.object(self.window, "_confirm", return_value=False) as confirm,
+            mock.patch.object(self.window, "_start_job") as start,
+        ):
+            self.window.roi_cutoff_slider.setValue(199)
+        confirm.assert_called_once()
+        self.assertIn("take longer", confirm.call_args.args[1])
+        start.assert_not_called()
+        self.assertEqual(self.window.roi_cutoff_value.text(), "3.50")
+        self.assertEqual(len(result.load_rois()), 1)
+        with (
+            mock.patch.object(self.window, "_confirm", return_value=True) as confirm,
+            mock.patch.object(self.window, "_start_job") as start,
+        ):
+            self.window.roi_cutoff_slider.setValue(199)
+            confirm.assert_called_once()
+            start.assert_called_once()
+            confirm.reset_mock()
+            start.reset_mock()
+            self.window.roi_cutoff_slider.setValue(200)
+            confirm.assert_not_called()
+            start.assert_called_once()
+
+    def test_cutoff_slider_and_reset_update_only_the_current_videos_rois(self):
+        y, x = np.ogrid[:256, :384]
+        stack = 100 + np.random.default_rng(42).normal(0, 3, (5, 256, 384))
+        stack += 1000 * np.exp(-((y - 70) ** 2 + (x - 70) ** 2) / 72)
+        stack += 5 * np.exp(-((y - 194) ** 2 + (x - 314) ** 2) / 72)
+        folder = self.root / "roi-videos"
+        folder.mkdir()
+        first = folder / "first.tif"
+        second = folder / "second.tif"
+        tifffile.imwrite(
+            first,
+            stack.astype(np.float32),
+            metadata={"axes": "TYX"},
+            photometric="minisblack",
+        )
+        shutil.copyfile(first, second)
+        self.window.open_data_folder(folder)
+        self.wait_for_video()
+        for path in (first, second):
+            settings = self.window.project.videos[str(path)]
+            settings.roles_confirmed = True
+            settings.frame_interval_s = 1.0
+        self.window.video_table.selectAll()
+        self.window._update_enabled()
+        viewer = self.window.video_widget
+        viewer.set_current_frame(2)
+        self.window.gamma_slider.setValue(20)
+        viewer.roi_add_button.click()
+        viewer._on_mouse_press(
+            SimpleNamespace(inaxes=viewer.ax_ovl, button=1, xdata=96.0, ydata=96.0)
+        )
+        self.assertTrue(self.window.cur_vr.load_meta()["manual_rois_used"])
+        slider = self.window.roi_cutoff_slider
+
+        def wait_for_detection():
+            deadline = time.monotonic() + 10
+            while self.window._job is not None:
+                self.application.processEvents()
+                self.assertLess(time.monotonic(), deadline, "ROI detection did not finish")
+                time.sleep(0.005)
+
+        with (
+            mock.patch.object(
+                VideoResult, "read_stack", side_effect=OSError("TIFF decoded again")
+            ),
+            mock.patch.object(self.window, "_show_error") as errors,
+            mock.patch.object(self.window, "_confirm", return_value=False) as confirm,
+        ):
+            slider.setSliderDown(True)
+            slider.setSliderPosition(2500)
+            self.assertIsNone(self.window._job)
+            slider.setSliderDown(False)
+            self.assertIsNotNone(self.window._job)
+            wait_for_detection()
+            self.assertEqual(len(viewer.ax_ovl.patches), 1)
+            self.assertEqual(self.window.cur_vr.load_meta()["roi_cutoff_rel"], 25)
+            self.window.roi_cutoff_reset_button.click()
+            wait_for_detection()
+            errors.assert_not_called()
+            confirm.assert_not_called()
+        self.assertEqual(len(viewer.ax_ovl.patches), 2)
+        self.assertEqual(self.window.cur_vr.load_meta()["roi_cutoff_rel"], 10)
+        self.assertEqual(viewer.cur_frame, 2)
+        self.assertEqual(self.window.gamma_value.text(), "2.0")
+        self.assertEqual(self.window.project.result(second).load_rois(), [])
 
     def test_training_cli_rejects_checkpoint_initialization_switch(self):
         output = subprocess.run(

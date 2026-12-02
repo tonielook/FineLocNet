@@ -3,12 +3,17 @@
 from typing import List, Tuple
 
 import numpy as np
-from scipy.ndimage import find_objects, gaussian_filter, label, maximum_filter
+from scipy.ndimage import (
+    find_objects,
+    gaussian_filter,
+    label,
+    map_coordinates,
+    maximum_filter,
+)
 from scipy.spatial import cKDTree
 
 from ._roi_geometry import (
     BEAD_MARGIN,
-    CUTOFF_REL,
     FILTER_SIGMA,
     MIN_DISTANCE,
     ROI_SIZE,
@@ -19,6 +24,34 @@ from ._roi_geometry import (
 
 
 MAX_DETECTED_PEAKS = 512
+CUTOFF_REL = 10
+ROI_DETECTION_METHOD = "local_contrast_mip"
+
+
+def _local_background(filtered: np.ndarray, y: np.ndarray, x: np.ndarray):
+    """Interpolate the median and robust noise from roughly ROI-sized tiles."""
+    height, width = filtered.shape
+    y_edges, x_edges = (
+        np.linspace(0, length, max(1, round(length / ROI_SIZE)) + 1, dtype=int)
+        for length in (height, width)
+    )
+    shape = (len(y_edges) - 1, len(x_edges) - 1)
+    medians = np.empty(shape)
+    noise = np.empty(shape)
+    for row, (top, bottom) in enumerate(zip(y_edges[:-1], y_edges[1:])):
+        for col, (left, right) in enumerate(zip(x_edges[:-1], x_edges[1:])):
+            tile = filtered[top:bottom, left:right]
+            median = np.median(tile)
+            medians[row, col] = median
+            noise[row, col] = 1.4826 * np.median(np.abs(tile - median))
+    coordinates = [
+        np.interp(pixels, (edges[:-1] + edges[1:] - 1) / 2, np.arange(len(edges) - 1))
+        for pixels, edges in ((y, y_edges), (x, x_edges))
+    ]
+    return (
+        map_coordinates(medians, coordinates, order=1, mode="nearest"),
+        map_coordinates(noise, coordinates, order=1, mode="nearest"),
+    )
 
 
 def detect_beads_smap(
@@ -28,44 +61,24 @@ def detect_beads_smap(
     min_distance: int = MIN_DISTANCE,
     roi_margin: int = 10,
 ) -> List[Tuple[float, float, float]]:
-    """Detect one representative per connected local-maximum plateau.
-
-    The CFP images contain large saturated regions. The original implementation
-    returned every pixel in those plateaus and then ran an O(N^2) deduplication
-    loop. This version labels connected plateau pixels, reduces each component
-    to one representative, and applies distance suppression with a KD-tree.
-    """
+    """Find positive, locally prominent peaks in the temporal maximum projection."""
     image = np.asarray(mip_image, dtype=np.float64)
-    image = image - float(image.min())
+    if image.ndim != 2 or not image.size or not np.isfinite(image).all():
+        raise ValueError("ROI detection requires a finite 2D intensity projection.")
+    if not np.isfinite(cutoff_rel) or cutoff_rel <= 0:
+        raise ValueError("The ROI detection cutoff must be positive and finite.")
+    if not np.isfinite(filter_sigma) or filter_sigma <= 0:
+        raise ValueError("The ROI detection filter scale must be positive and finite.")
+    image = image - image.min()
     kernel_radius = int(round(filter_sigma * 3 / 2))
     filtered = gaussian_filter(
-        image,
-        sigma=filter_sigma,
-        truncate=kernel_radius / filter_sigma,
-    )
+        image, sigma=filter_sigma, radius=kernel_radius
+    ) - gaussian_filter(image, sigma=3 * filter_sigma)
 
     height, width = filtered.shape
-    central = filtered[
-        roi_margin : height - roi_margin,
-        roi_margin : width - roi_margin,
-    ].ravel()
-    if central.size == 0:
-        central = filtered.ravel()
-    lower_quantile = float(np.quantile(central, 0.30))
-    background = central[central <= lower_quantile]
-    background_mean = float(background.mean() if background.size else central.mean())
-    background_std = float(background.std() if background.size else central.std())
-    flat = filtered.ravel()
-    top_count = min(5, flat.size)
-    top_mean = float(np.partition(flat, flat.size - top_count)[-top_count:].mean())
-    cutoff = background_mean + max(
-        2.5 * background_std,
-        (top_mean - background_mean) / 15.0,
-    )
-    cutoff *= float(cutoff_rel)
-
+    noise_floor = 64 * np.finfo(image.dtype).eps * max(1.0, float(image.max()))
     peak_mask = (filtered == maximum_filter(filtered, size=3, mode="nearest")) & (
-        filtered > cutoff
+        filtered > noise_floor
     )
     if roi_margin > 0:
         peak_mask[:roi_margin, :] = False
@@ -73,9 +86,28 @@ def detect_beads_smap(
         peak_mask[:, :roi_margin] = False
         peak_mask[:, -roi_margin:] = False
 
-    if not peak_mask.any():
-        y, x = np.unravel_index(np.argmax(filtered), filtered.shape)
-        return [(float(x), float(y), float(filtered[y, x]))]
+    y, x = np.nonzero(peak_mask)
+    if not x.size:
+        return []
+    background, noise = _local_background(filtered, y, x)
+    # A spot must rise above its surroundings in both directions. This
+    # rejects ridges and illumination edges that can look like local maxima.
+    offset = max(1, round(2.5 * filter_sigma))
+    horizontal = np.minimum(
+        filtered[y, np.maximum(0, x - offset)],
+        filtered[y, np.minimum(width - 1, x + offset)],
+    )
+    vertical = np.minimum(
+        filtered[np.maximum(0, y - offset), x],
+        filtered[np.minimum(height - 1, y + offset), x],
+    )
+    prominence = filtered[y, x] - np.maximum.reduce(
+        [np.zeros_like(background), background, horizontal, vertical]
+    )
+    keep = prominence > cutoff_rel * np.maximum(noise, noise_floor)
+    peak_mask[y[~keep], x[~keep]] = False
+    if not keep.any():
+        return []
 
     components, _ = label(peak_mask, structure=np.ones((3, 3), dtype=np.uint8))
     candidates = []
@@ -129,6 +161,8 @@ def plan_rois_for_stack(
         cutoff_rel=cutoff_rel,
         min_distance=min_distance,
     )
+    if not beads:
+        return [], [], mip
     frame_shape = stack.shape[1:] if stack.ndim == 3 else stack.shape
     rois = plan_rois(
         beads,

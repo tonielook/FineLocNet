@@ -5,13 +5,20 @@ import os
 import pandas as pd
 from typing import Dict, List, Optional, Union
 from pathlib import Path
-from .roi import BEAD_MARGIN, CUTOFF_REL, ROI_SIZE, Roi
+from .roi import (
+    BEAD_MARGIN,
+    CUTOFF_REL,
+    ROI_DETECTION_METHOD,
+    ROI_SIZE,
+    Roi,
+    compute_mip,
+    plan_rois_for_stack,
+)
 import json
 from dataclasses import replace
 import numpy as np
 import scipy.io as sio
 from .modality import detect_tiff_modality, read_channel_stack
-from .roi import plan_rois_for_stack
 
 
 DEFAULT_PIXEL_SIZE_NM = 78.0
@@ -123,6 +130,11 @@ class VideoResult:
     def read_stack(self):
         return read_channel_stack(self.video_path, self.modality.dna_channel)
 
+    @property
+    def n_frames(self) -> int:
+        modality = self.modality
+        return modality.shape[modality.axes.index("T")] if "T" in modality.axes else 1
+
     def read_cell_stack(self):
         channel = self.modality.cell_channel
         return (
@@ -195,12 +207,22 @@ class VideoResult:
                 "Input must contain frames at least {0} x {0} pixels.".format(roi_size)
             )
         previous_meta = self.load_meta()
-        (rois, beads, mip) = plan_rois_for_stack(
-            stack, roi_size=roi_size, bead_margin=bead_margin, cutoff_rel=roi_cutoff_rel
-        )
-        if rois_override is not None:
+        if rois_override is None:
+            rois, beads, mip = plan_rois_for_stack(
+                stack, roi_size=roi_size, bead_margin=bead_margin, cutoff_rel=roi_cutoff_rel
+            )
+            detection_method = ROI_DETECTION_METHOD
+            if not rois:
+                raise ValueError(
+                    "No ROI candidates passed the cutoff. Review and add ROIs first."
+                )
+        else:
             if not rois_override:
                 raise ValueError("At least one reviewed DNA ROI is required.")
+            mip = compute_mip(stack)
+            beads = previous_meta.get("beads", [])
+            roi_cutoff_rel = previous_meta.get("roi_cutoff_rel", roi_cutoff_rel)
+            detection_method = previous_meta.get("roi_detection_method")
             clean_rois = []
             for index, roi in enumerate(rois_override):
                 roi = Roi.from_dict(roi) if isinstance(roi, dict) else roi
@@ -316,6 +338,8 @@ class VideoResult:
         ):
             if key in previous_meta:
                 meta[key] = previous_meta[key]
+        if detection_method is not None:
+            meta["roi_detection_method"] = detection_method
         self.save_meta(meta)
         return meta
 

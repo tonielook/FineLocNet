@@ -8,6 +8,8 @@ import pandas as pd
 from scipy.ndimage import gaussian_filter
 from skimage.feature import match_template
 
+from .tracking import fill_track_gaps, msd_curve
+
 
 DEFAULT_WINDOW_SIZE_PX = 256
 DEFAULT_MAX_SHIFT_PX = 32
@@ -1054,32 +1056,7 @@ def relative_msd_per_track(
         positions = trajectory[["x", "y", "z"]].to_numpy(dtype=float)
         if len(frames) < 2:
             continue
-        squared_displacements = {}
-        for start in range(len(frames) - 1):
-            frame_lags = frames[start + 1 :] - frames[start]
-            displacements = positions[start + 1 :] - positions[start]
-            squared = np.sum(displacements * displacements, axis=1)
-            for lag, value in zip(frame_lags, squared):
-                if lag <= 0:
-                    raise ValueError(
-                        "Track {0} has duplicate or reversed frames".format(
-                            int(track_id)
-                        )
-                    )
-                squared_displacements.setdefault(int(lag), []).append(float(value))
-        frame_lags = sorted(squared_displacements)
-        times = [lag * float(frame_interval_s) for lag in frame_lags]
-        result[int(track_id)] = pd.DataFrame(
-            {
-                "tau": times,
-                "MSD": [
-                    float(np.mean(squared_displacements[lag])) for lag in frame_lags
-                ],
-                "time": times,
-                "lag_frames": frame_lags,
-                "n_pairs": [len(squared_displacements[lag]) for lag in frame_lags],
-            }
-        )
+        result[int(track_id)] = msd_curve(frames, positions, frame_interval_s)
     return result
 
 
@@ -1111,6 +1088,7 @@ def save_relative_from_existing_cell_motion(
         raise FileNotFoundError(
             "Saved cell registration is unavailable; run Re-register first"
         )
+    tracks = fill_track_gaps(tracks, video_result.n_frames)
     relative_tracks = calculate_relative_tracks(tracks, cell_motion, allow_partial=True)
     msd_dict = relative_msd_per_track(relative_tracks, frame_interval_s)
     average = average_relative_msd(msd_dict)
@@ -1157,6 +1135,7 @@ def save_relative_analysis(
     if not modality.has_cell_reference:
         raise ValueError("Relative movement requires a selected cell-reference channel")
     dna_stack = video_result.read_stack()
+    tracks = fill_track_gaps(tracks, len(dna_stack))
     shared_reference = modality.cell_channel == modality.dna_channel
     cell_stack = dna_stack if shared_reference else video_result.read_cell_stack()
     if shared_reference:
@@ -1219,7 +1198,7 @@ def save_relative_analysis(
             else "cell_channel",
             str(transform_model),
         ),
-        "reference_strategy": "first_valid_track_frame",
+        "reference_strategy": "first_video_frame",
         "transform_model": str(transform_model),
         "cell_channel_index": int(modality.cell_channel),
         "cell_channel_name": modality.cell_channel_name,

@@ -1,5 +1,7 @@
 """PSF preview, track review, cell-registration, and ensemble views."""
 
+from contextlib import contextmanager
+
 import cv2
 import numpy as np
 import pandas as pd
@@ -7,6 +9,7 @@ from PyQt5 import QtCore, QtWidgets
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from . import _widgets as widgets
+from . import pipeline
 from .roi import ROI_SIZE, Roi
 from .modality import preview_channel_limits, normalize_preview_channel
 from ._registration_options import (
@@ -19,8 +22,10 @@ from .registration import (
     DEFAULT_MAX_SHIFT_PX,
     DEFAULT_DNA_MASK_RADIUS_PX,
 )
+from .tracking import fill_track_gaps
 
 CELL_MOTION_COLOR = "#00d8ff"
+DEFAULT_DISPLAY_GAMMA = 1.0
 
 
 class VideoWidget(widgets.DualVideoWidget):
@@ -31,6 +36,7 @@ class VideoWidget(widgets.DualVideoWidget):
 
     def __init__(self, parent=None):
         self._shutting_down = False
+        self._draw_suspended = False
         super().__init__(parent)
         self.dna_stack = None
         self.cell_stack = None
@@ -38,6 +44,7 @@ class VideoWidget(widgets.DualVideoWidget):
         self.cell_motion = None
         self.active_dna_id = None
         self._channel_limits = {}
+        self._display_gamma = DEFAULT_DISPLAY_GAMMA
         self._dna_channel_name = "Object"
         self._cell_channel_name = "cell"
         self.channel_combo = QtWidgets.QComboBox()
@@ -100,10 +107,6 @@ class VideoWidget(widgets.DualVideoWidget):
         self.roi_move_button = QtWidgets.QToolButton()
         self.roi_move_button.setText("Move")
         self.roi_move_button.setCheckable(True)
-        self.roi_inspect_button = QtWidgets.QToolButton()
-        self.roi_inspect_button.setText("Inspect")
-        self.roi_inspect_button.setCheckable(True)
-        self.roi_inspect_button.setChecked(True)
         self.roi_add_button = QtWidgets.QToolButton()
         self.roi_add_button.setText("Add")
         self.roi_add_button.setCheckable(True)
@@ -111,21 +114,22 @@ class VideoWidget(widgets.DualVideoWidget):
         self.roi_remove_button.setText("Remove")
         self.roi_remove_button.setCheckable(True)
         self.roi_mode_group = QtWidgets.QButtonGroup(self)
-        self.roi_mode_group.setExclusive(True)
+        self.roi_mode_group.setExclusive(False)
         for button in (
-            self.roi_inspect_button,
             self.roi_move_button,
             self.roi_add_button,
             self.roi_remove_button,
         ):
             self.roi_mode_group.addButton(button)
         self.roi_mode_group.buttonClicked.connect(self._activate_roi_mode)
-        self.roi_move_button.setToolTip("Drag an existing ROI in the right preview.")
+        self.roi_move_button.setToolTip(
+            "Drag an existing ROI in the right preview. Click Move again to exit."
+        )
         self.roi_add_button.setToolTip(
-            "Click the right preview to add a 176 x 176 ROI."
+            "Click the right preview to add a 176 x 176 ROI. Click Add again to exit."
         )
         self.roi_remove_button.setToolTip(
-            "Click an ROI in the right preview to remove it."
+            "Click an ROI in the right preview to remove it. Click Remove again to exit."
         )
         selector_row = QtWidgets.QHBoxLayout()
         selector_row.addWidget(QtWidgets.QLabel("Image:"))
@@ -149,14 +153,13 @@ class VideoWidget(widgets.DualVideoWidget):
             if registration_row.itemAt(index).widget() is not None
         ]
         self.roi_controls = QtWidgets.QGroupBox("2. Object ROIs (176 x 176)")
-        roi_layout = QtWidgets.QVBoxLayout(self.roi_controls)
-        roi_row = QtWidgets.QHBoxLayout()
-        roi_row.addWidget(self.roi_inspect_button)
-        roi_row.addWidget(self.roi_move_button)
-        roi_row.addWidget(self.roi_add_button)
-        roi_row.addWidget(self.roi_remove_button)
-        roi_row.addStretch(1)
-        roi_layout.addLayout(roi_row)
+        self.roi_actions = QtWidgets.QHBoxLayout()
+        self.roi_actions.setSpacing(2)
+        self.roi_actions.addWidget(self.roi_move_button)
+        self.roi_actions.addWidget(self.roi_add_button)
+        self.roi_actions.addWidget(self.roi_remove_button)
+        self.roi_actions.addStretch(1)
+        QtWidgets.QVBoxLayout(self.roi_controls).addLayout(self.roi_actions)
         self.layout().insertWidget(2, self.roi_controls)
         self.canvas.mpl_connect("resize_event", self._layout_previews)
         self._layout_previews()
@@ -177,6 +180,10 @@ class VideoWidget(widgets.DualVideoWidget):
 
     def set_active_dna_id(self, identifier):
         self.active_dna_id = int(identifier) if identifier is not None else None
+        self.draw_frame()
+
+    def set_display_gamma(self, gamma: float) -> None:
+        self._display_gamma = gamma
         self.draw_frame()
 
     def _show_viewer_info(self):
@@ -217,7 +224,7 @@ class VideoWidget(widgets.DualVideoWidget):
             ),
             (
                 "Overview",
-                "\n                <h2>Registration target and reference</h2>\n                <p>The app registers a <b>local image patch around each DNA\n                track</b>. It does not segment a complete cell and does not\n                identify a biological cell boundary.</p>\n                <p>For each track, its first tracked frame is the fixed\n                reference. Every later frame is compared directly with this\n                first frame. Transforms are therefore not accumulated\n                frame-to-frame.</p>\n                <h3>Current settings</h3>\n                {settings}\n                <h3>Shared image preparation</h3>\n                <ol>\n                  <li>Extract one square cell patch and one DNA patch, centered\n                  on the DNA track's first-frame position. The patch size is the\n                  Registration window.</li>\n                  <li>Before DNA registration, replace circular regions around\n                  all tracked DNA spots with a Gaussian-smoothed local\n                  background. This prevents the moving DNA PSF from pulling the\n                  estimated cell transform.</li>\n                  <li>For each patch, apply Gaussian smoothing with\n                  &sigma;=1 px, subtract a broad Gaussian background with\n                  &sigma;=16 px, subtract the mean, and divide by the standard\n                  deviation.</li>\n                  <li>In dual-channel mode, combine the normalized evidence as\n                  0.80 x cell + 0.20 x masked DNA. cell is deliberately the\n                  dominant cell-structure signal.</li>\n                </ol>\n                <p>The four displayed corners are the corners of one reference\n                square after applying the single transform fitted from image\n                intensities throughout the registration region. They are not\n                independently tracked features.</p>\n                ".format(
+                "\n                <h2>Registration target and reference</h2>\n                <p>The app registers a <b>local image patch around each DNA\n                track</b>. It does not segment a complete cell and does not\n                identify a biological cell boundary.</p>\n                <p>The first video frame is the fixed reference for each\n                full-video track. Every later frame is compared directly with\n                this reference.</p>\n                <h3>Current settings</h3>\n                {settings}\n                <h3>Shared image preparation</h3>\n                <ol>\n                  <li>Extract one square cell patch and one DNA patch, centered\n                  on the DNA track's first-frame position. The patch size is the\n                  Registration window.</li>\n                  <li>Before DNA registration, replace circular regions around\n                  all tracked DNA spots with a Gaussian-smoothed local\n                  background. This prevents the moving DNA PSF from pulling the\n                  estimated cell transform.</li>\n                  <li>For each patch, apply Gaussian smoothing with\n                  &sigma;=1 px, subtract a broad Gaussian background with\n                  &sigma;=16 px, subtract the mean, and divide by the standard\n                  deviation.</li>\n                  <li>In dual-channel mode, combine the normalized evidence as\n                  0.80 x cell + 0.20 x masked DNA. cell is deliberately the\n                  dominant cell-structure signal.</li>\n                </ol>\n                <p>The four displayed corners are the corners of one reference\n                square after applying the single transform fitted from image\n                intensities throughout the registration region. They are not\n                independently tracked features.</p>\n                ".format(
                     settings=current_settings
                 ),
             ),
@@ -469,22 +476,29 @@ class VideoWidget(widgets.DualVideoWidget):
             button.setEnabled(roi_enabled)
         self.draw_frame()
 
-    def _activate_roi_mode(self, button):
+    def _clear_roi_mode(self, keep=None):
         self._drag_roi = None
-        if button is self.roi_inspect_button:
+        for button in self.roi_mode_group.buttons():
+            if button is not keep:
+                button.setChecked(False)
+
+    def _activate_roi_mode(self, button):
+        self._clear_roi_mode(keep=button)
+        if not button.isChecked():
             return
         if self.timer.isActive():
             self.toggle_play()
+        self._show_absolute_review()
+
+    def _show_absolute_review(self):
         self.registration_debug_button.setChecked(False)
         self.overlay_combo.setCurrentIndex(self.overlay_combo.findData("absolute"))
         if self.channel_combo.currentData() == "stabilized":
             self.channel_combo.setCurrentIndex(self.channel_combo.findData("dna"))
 
     def _on_channel_mode_changed(self):
-        if (
-            self.channel_combo.currentData() == "stabilized"
-            and self.overlay_combo.model().item(1).isEnabled()
-        ):
+        mode = self.channel_combo.currentData()
+        if mode == "stabilized" and self.overlay_combo.model().item(1).isEnabled():
             if self.overlay_combo.currentIndex() != 1:
                 self.overlay_combo.setCurrentIndex(1)
             else:
@@ -511,6 +525,12 @@ class VideoWidget(widgets.DualVideoWidget):
     def _sample_limits(stack):
         return preview_channel_limits(stack)
 
+    def begin_loading(self, message):
+        self.timer.stop()
+        self.play_btn.setText("Play")
+        self._drag_roi = None
+        self.frame_label.setText(message)
+
     def _set_relative_option_enabled(self, enabled):
         item = self.overlay_combo.model().item(1)
         if item is not None:
@@ -529,7 +549,17 @@ class VideoWidget(widgets.DualVideoWidget):
         if not enabled:
             self.registration_debug_button.setChecked(False)
 
-    def set_data(self, stack, detections, tracks, rois):
+    @contextmanager
+    def batch_update(self):
+        previous = self._draw_suspended
+        self._draw_suspended = True
+        try:
+            yield
+        finally:
+            self._draw_suspended = previous
+            self.draw_frame()
+
+    def set_data(self, stack, detections, tracks, rois, *, limits=None, beads=()):
         self.active_dna_id = None
         self.dna_stack = stack
         self.cell_stack = None
@@ -537,7 +567,7 @@ class VideoWidget(widgets.DualVideoWidget):
         self.cell_motion = None
         self._channel_limits = {}
         self._set_relative_option_enabled(False)
-        self.roi_inspect_button.setChecked(True)
+        self._clear_roi_mode()
         self.channel_combo.blockSignals(True)
         self.channel_combo.setCurrentIndex(0)
         self.channel_combo.blockSignals(False)
@@ -545,13 +575,15 @@ class VideoWidget(widgets.DualVideoWidget):
         self.detections = detections
         self.tracks = tracks
         self.rois = rois or []
-        self.det_beads = []
+        self.det_beads = [(float(bead[0]), float(bead[1])) for bead in beads]
         self.n_frames = int(stack.shape[0]) if stack is not None else 0
         self.cur_frame = 0
         self._zoom_xlim = None
         self._zoom_ylim = None
         if stack is not None and self.n_frames:
-            self._channel_limits["dna"] = self._sample_limits(stack)
+            self._channel_limits["dna"] = (
+                self._sample_limits(stack) if limits is None else limits["dna"]
+            )
             (self._vmin, self._vmax) = self._channel_limits["dna"]
         self.slider.blockSignals(True)
         self.slider.setMinimum(0)
@@ -561,8 +593,22 @@ class VideoWidget(widgets.DualVideoWidget):
         self.frame_label.setText("1 / {0}".format(self.n_frames))
         self.draw_frame()
 
+    def set_detected_rois(self, rois, beads):
+        with self.batch_update():
+            self._clear_roi_mode()
+            self.rois = rois
+            self.det_beads = [(float(bead[0]), float(bead[1])) for bead in beads]
+            self._show_absolute_review()
+
     def set_channel_stacks(
-        self, dna_stack, cell_stack, dna_name, cell_name, *, shared_reference=False
+        self,
+        dna_stack,
+        cell_stack,
+        dna_name,
+        cell_name,
+        *,
+        shared_reference=False,
+        limits=None,
     ):
         if cell_stack is not None and dna_stack.shape != cell_stack.shape:
             raise ValueError(
@@ -577,9 +623,13 @@ class VideoWidget(widgets.DualVideoWidget):
         self.n_frames = int(dna_stack.shape[0])
         self._dna_channel_name = str(dna_name)
         self._cell_channel_name = str(cell_name)
-        self._channel_limits = {"dna": self._sample_limits(dna_stack)}
+        self._channel_limits = {
+            "dna": self._sample_limits(dna_stack) if limits is None else limits["dna"]
+        }
         if cell_stack is not None:
-            self._channel_limits["cell"] = self._sample_limits(cell_stack)
+            self._channel_limits["cell"] = (
+                self._sample_limits(cell_stack) if limits is None else limits["cell"]
+            )
         selected_mode = self.channel_combo.currentData() or "dna"
         self.channel_combo.blockSignals(True)
         self.channel_combo.clear()
@@ -724,30 +774,30 @@ class VideoWidget(widgets.DualVideoWidget):
     def _normalize_channel(frame, limits):
         return normalize_preview_channel(frame, limits)
 
+    def _display_channel(self, channel):
+        stack = self.dna_stack if channel == "dna" else self.cell_stack
+        image = self._normalize_channel(
+            stack[self.cur_frame], self._channel_limits[channel]
+        )
+        if self._display_gamma != DEFAULT_DISPLAY_GAMMA:
+            np.power(image, 1.0 / self._display_gamma, out=image)
+        return image
+
     def _display_frame(self):
         mode = self.channel_combo.currentData() or "dna"
         self._display_cell_shift = (0.0, 0.0)
         self._display_uses_extent = False
         self._display_motion_row = None
-        dna = self._normalize_channel(
-            self.dna_stack[self.cur_frame], self._channel_limits["dna"]
-        )
-        rgb = np.zeros(dna.shape + (3,), dtype=np.float32)
+        rgb = np.zeros(self.dna_stack.shape[1:] + (3,), dtype=np.float32)
         if mode == "dna":
-            rgb[..., 0] = dna
+            rgb[..., 0] = self._display_channel("dna")
             label = "{0} object channel (red display)".format(self._dna_channel_name)
         elif mode == "cell":
-            cell = self._normalize_channel(
-                self.cell_stack[self.cur_frame], self._channel_limits["cell"]
-            )
-            rgb[..., 1] = cell
+            rgb[..., 1] = self._display_channel("cell")
             label = "{0} cell channel (green display)".format(self._cell_channel_name)
         else:
-            cell = self._normalize_channel(
-                self.cell_stack[self.cur_frame], self._channel_limits["cell"]
-            )
-            rgb[..., 0] = dna
-            rgb[..., 1] = cell
+            rgb[..., 0] = self._display_channel("dna")
+            rgb[..., 1] = self._display_channel("cell")
             if mode == "stabilized":
                 active_id = self._active_registration_id()
                 motion = (
@@ -1237,7 +1287,6 @@ class VideoWidget(widgets.DualVideoWidget):
     def _on_mouse_press(self, event):
         if (
             self.dna_stack is None
-            or self.roi_inspect_button.isChecked()
             or self.overlay_combo.currentData() != "absolute"
         ):
             return
@@ -1272,10 +1321,11 @@ class VideoWidget(widgets.DualVideoWidget):
                         self.draw_frame()
                         break
                 return
-        super()._on_mouse_press(event)
+        if self.roi_move_button.isChecked():
+            super()._on_mouse_press(event)
 
     def draw_frame(self):
-        if self._shutting_down:
+        if self._shutting_down or self._draw_suspended:
             return
         self.ax_raw.clear()
         self.ax_ovl.clear()
@@ -1367,53 +1417,6 @@ class VideoWidget(widgets.DualVideoWidget):
 
 class RelativeMSDWidget(widgets.MSDWidget):
     """The standard MSD chart with gap-aware cell-relative component fits."""
-
-    def _axis_msd_for_bead(self, bead_id, axis):
-        if self._tracks is None or self._tracks.empty:
-            return None
-        trajectory = self._tracks[
-            self._tracks["id"].astype(int) == int(bead_id)
-        ].sort_values("frame")
-        if "registration_valid" in trajectory.columns:
-            trajectory = trajectory[
-                trajectory["registration_valid"].fillna(False).astype(bool)
-            ]
-        if trajectory.empty or axis not in trajectory.columns:
-            return None
-        frame_interval_s = 1.0
-        curve = self._msd_dict.get(int(bead_id))
-        if curve is not None and (not curve.empty):
-            if "lag_frames" in curve.columns:
-                first = curve.iloc[0]
-                lag_frames = int(first["lag_frames"])
-                if lag_frames > 0:
-                    frame_interval_s = float(first["time"]) / float(lag_frames)
-            elif float(curve["time"].iloc[0]) > 0:
-                frame_interval_s = float(curve["time"].iloc[0])
-        frames = trajectory["frame"].to_numpy(dtype=int)
-        values = trajectory[axis].to_numpy(dtype=float)
-        squared_displacements = {}
-        for start in range(len(values) - 1):
-            lags = frames[start + 1 :] - frames[start]
-            displacements = values[start + 1 :] - values[start]
-            for lag, squared in zip(lags, displacements**2):
-                if int(lag) > 0:
-                    squared_displacements.setdefault(int(lag), []).append(
-                        float(squared)
-                    )
-        lag_frames = sorted(squared_displacements)
-        times = [lag * frame_interval_s for lag in lag_frames]
-        return pd.DataFrame(
-            {
-                "time": times,
-                "tau": times,
-                "MSD": [
-                    float(np.mean(squared_displacements[lag])) for lag in lag_frames
-                ],
-                "lag_frames": lag_frames,
-                "n_pairs": [len(squared_displacements[lag]) for lag in lag_frames],
-            }
-        )
 
     def show_msd(
         self, msd_dict, avg, selected=None, preserve_fit_window=False, tracks=None
@@ -1690,7 +1693,13 @@ class EnsembleWidget(widgets.EnsembleMSDWidget):
             absolute_tracks = absolute_tracks[
                 absolute_tracks["id"].astype(int).isin(included_ids)
             ].copy()
-            relative_tracks = video_result.load_relative_tracks()
+            msd_tracks = fill_track_gaps(absolute_tracks, video_result.n_frames)
+            msd_tracks["msd_filled"] = ~pd.MultiIndex.from_frame(
+                msd_tracks[["id", "frame"]]
+            ).isin(pd.MultiIndex.from_frame(absolute_tracks[["id", "frame"]]))
+            relative_tracks = pipeline.relative_tracks_for_msd(
+                video_result, absolute_tracks
+            )
             relative_snapshot = None
             if relative_tracks is not None and (not relative_tracks.empty):
                 relative_tracks = relative_tracks[
@@ -1720,6 +1729,7 @@ class EnsembleWidget(widgets.EnsembleMSDWidget):
                 {
                     "video_result": video_result,
                     "tracks": absolute_tracks.copy(),
+                    "msd_tracks": msd_tracks,
                     "relative_tracks": relative_snapshot,
                     "meta": dict(meta),
                 }
@@ -1733,7 +1743,7 @@ class EnsembleWidget(widgets.EnsembleMSDWidget):
             fixed_alpha = float(
                 np.clip(float(meta.get("msd_fixed_alpha", 1.0)), 0.05, 2.0)
             )
-            track_sets = (("absolute", absolute_tracks), ("relative", relative_tracks))
+            track_sets = (("absolute", msd_tracks), ("relative", relative_tracks))
             for motion_type, tracks in track_sets:
                 if tracks is None or tracks.empty:
                     continue

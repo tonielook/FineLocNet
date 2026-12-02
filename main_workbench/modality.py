@@ -279,8 +279,20 @@ def _open_array(path):
 
 def read_channel_stack(path, channel_index: int) -> np.ndarray:
     """Return one TIFF channel as a ``(time, y, x)`` array."""
+    return read_channel_stacks(path, (channel_index,))[0]
+
+
+def read_channel_stacks(path, channel_indices) -> tuple[np.ndarray, ...]:
+    """Read requested channels with a single TIFF mapping or decode."""
     modality = detect_tiff_modality(path)
     array = _open_array(path)
+    channels = {
+        index: _channel_view(array, modality, index) for index in set(channel_indices)
+    }
+    return tuple(channels[index] for index in channel_indices)
+
+
+def _channel_view(array, modality, channel_index):
     axes = list(modality.axes)
 
     if "C" in axes:

@@ -1,22 +1,37 @@
-"""DBSCAN tracking and unchanged time-averaged MSD estimators."""
+"""DBSCAN tracking, trajectory filling, and time-averaged MSD."""
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.cluster import DBSCAN
 
 
-def compute_msd(
-    positions: np.ndarray, time_interval: float
-) -> Tuple[List[float], List[float]]:
-    """Compute MSD curve for one trajectory of shape (N, 3)."""
-    max_tau = positions.shape[0] - 1
-    (msd, tau_values) = ([], [])
-    for tau in range(1, max_tau + 1):
-        disp = positions[tau:] - positions[:-tau]
-        msd.append(float(np.mean(np.sum(disp**2, axis=1))))
-        tau_values.append(tau * time_interval)
-    return (tau_values, msd)
+def msd_curve(
+    frames: np.ndarray, positions: np.ndarray, time_interval: float
+) -> pd.DataFrame:
+    """Average squared displacements at each actual frame lag."""
+    steps = np.diff(frames)
+    if np.any(steps <= 0):
+        raise ValueError("MSD requires unique frames in increasing order.")
+    if not np.isfinite(time_interval) or time_interval <= 0:
+        raise ValueError("MSD requires a positive frame interval.")
+    contiguous = bool(np.all(steps == 1))
+    rows = []
+    max_lag = int(frames[-1] - frames[0]) if len(frames) else 0
+    for lag in range(1, max_lag + 1):
+        if contiguous:
+            displacement = positions[lag:] - positions[:-lag]
+        else:
+            n_origins = np.searchsorted(frames, frames[-1] - lag, side="right")
+            target_frames = frames[:n_origins] + lag
+            targets = np.searchsorted(frames, target_frames)
+            valid = frames[targets] == target_frames
+            displacement = positions[targets[valid]] - positions[:n_origins][valid]
+        if len(displacement):
+            time = lag * time_interval
+            msd = float(np.mean(np.sum(displacement**2, axis=1)))
+            rows.append((time, msd, time, lag, len(displacement)))
+    return pd.DataFrame(rows, columns=["tau", "MSD", "time", "lag_frames", "n_pairs"])
 
 
 def track_by_clustering(
@@ -98,52 +113,46 @@ def track_by_clustering(
 
 
 def fill_track_gaps(
-    tracks: pd.DataFrame, n_frames: Optional[int] = None, extend: bool = False
+    tracks: pd.DataFrame, n_frames: int
 ) -> pd.DataFrame:
-    """Fill missing frames in each track by linear interpolation.
-
-    Beads in this assay are expected to persist for the whole acquisition, so a
-    track with holes simply lost detections (missed in postprocessing or
-    dropped by a filter).  For every track this fills the missing frames between
-    its first and last observation by linearly interpolating x/y/z.  If
-    ``extend`` is True and ``n_frames`` is given, each track is additionally
-    stretched to cover *all* frames ``1..n_frames`` by holding the first/last
-    observed position (constant extrapolation), so every bead lives for the full
-    video.
-
-    Returns a new tracks DataFrame with the same ``frame,id,x,y,z`` columns.
-    """
-    if tracks is None or tracks.empty:
+    """Fill frames 1 through n_frames, holding positions beyond observations."""
+    if n_frames < 1:
+        raise ValueError("Gap filling requires the video frame count.")
+    if tracks.empty:
         return tracks
-    out_rows = []
+    full = np.arange(1, n_frames + 1)
+    groups = []
     for tid, g in tracks.groupby("id"):
         g = g.sort_values("frame")
-        frames = g["frame"].astype(int).to_numpy()
-        xs = g["x"].to_numpy(dtype=float)
-        ys = g["y"].to_numpy(dtype=float)
-        zs = g["z"].to_numpy(dtype=float)
-        if extend and n_frames:
-            (lo, hi) = (1, int(n_frames))
-        else:
-            (lo, hi) = (int(frames.min()), int(frames.max()))
-        full = np.arange(lo, hi + 1)
-        xi = np.interp(full, frames, xs)
-        yi = np.interp(full, frames, ys)
-        zi = np.interp(full, frames, zs)
-        for fr, x, y, z in zip(full, xi, yi, zi):
-            out_rows.append(
+        frames = g["frame"].to_numpy(dtype=float)
+        positions = g[["x", "y", "z"]].to_numpy(dtype=float)
+        if (
+            not np.isfinite(frames).all()
+            or np.any(frames != np.rint(frames))
+            or frames[0] < 1
+            or frames[-1] > n_frames
+            or np.any(np.diff(frames) <= 0)
+        ):
+            raise ValueError(
+                f"Track {tid} must have unique frame numbers in 1..{n_frames}."
+            )
+        if not np.isfinite(positions).all():
+            raise ValueError(f"Track {tid} contains nonfinite coordinates.")
+        if len(g) == n_frames:
+            groups.append(g)
+            continue
+        groups.append(
+            pd.DataFrame(
                 {
-                    "frame": int(fr),
-                    "id": int(tid),
-                    "x": float(x),
-                    "y": float(y),
-                    "z": float(z),
+                    "frame": full,
+                    "id": tid,
+                    "x": np.interp(full, frames, positions[:, 0]),
+                    "y": np.interp(full, frames, positions[:, 1]),
+                    "z": np.interp(full, frames, positions[:, 2]),
                 }
             )
-    out = pd.DataFrame(out_rows)
-    if out.empty:
-        return out
-    return out.sort_values(["id", "frame"]).reset_index(drop=True)
+        )
+    return pd.concat(groups, ignore_index=True)
 
 
 def msd_per_track(
@@ -155,12 +164,12 @@ def msd_per_track(
         return result
     for trk_id, traj in tracks.groupby("id"):
         traj = traj.sort_values("frame")
-        positions = traj[["x", "y", "z"]].values
-        if positions.shape[0] < 2:
+        if len(traj) < 2:
             continue
-        (tau_values, msd_values) = compute_msd(positions, time_interval)
-        result[int(trk_id)] = pd.DataFrame(
-            {"tau": tau_values, "MSD": msd_values, "time": tau_values}
+        result[int(trk_id)] = msd_curve(
+            traj["frame"].to_numpy(dtype=int),
+            traj[["x", "y", "z"]].to_numpy(dtype=float),
+            time_interval,
         )
     return result
 
@@ -187,9 +196,8 @@ def run_tracking_and_msd(
     detections,
     time_interval=1.0,
     coord_cols=("x", "y", "z"),
-    gap_fill=False,
-    extend_full=False,
-    n_frames=None,
+    *,
+    n_frames: int,
     **tracker_kwargs,
 ):
     allowed = {"eps", "min_samples", "z_weight", "min_age"}
@@ -205,7 +213,5 @@ def run_tracking_and_msd(
     tracks = track_by_clustering(detections, coord_cols=coord_cols, **tracker_kwargs)
     if tracks.empty:
         tracks = pd.DataFrame(columns=["frame", "id", "x", "y", "z"])
-    if gap_fill:
-        tracks = fill_track_gaps(tracks, n_frames=n_frames, extend=extend_full)
-    per_track = msd_per_track(tracks, time_interval)
+    per_track = msd_per_track(fill_track_gaps(tracks, n_frames), time_interval)
     return tracks, per_track, average_msd(per_track)

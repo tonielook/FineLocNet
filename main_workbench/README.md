@@ -1,77 +1,59 @@
 # FineLocNet Workbench
 
-FineLocNet Workbench integrates model training, GPP localization, object tracking,
-cell registration and mean-squared displacement (MSD) analysis.
-
 ## Start
 
-Use Python 3.11 and install the dependencies described in [README](../README.md).
-Localization and training require an NVIDIA GPU with a compatible driver.
-From the repository root, run:
+Use Python 3.11 and install the dependencies in the [installation guide](../README.md#1-install).
+Use an NVIDIA GPU with a compatible driver for inference and training.
+From the folder containing `finelocnet_workbench.py`, run:
 
 ```bash
 python finelocnet_workbench.py
 ```
 
-## Input videos
-
-Use single- or two-channel TIFF time series with axes `TYX`, `TCYX` or `CTYX`.
-Download examples from **Inference Example** in the
-[Google Drive dataset](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing).
-Keep target videos together in one folder.
-
 ## Inference and review
 
-1. Click **Choose new data folder...**, select your videos and use the included
-   **Pretrained GPP model**. To use a trained model, select it from the model list.
-2. In **1. Video settings**, assign the **Object channel** and
-   **Cell reference**. Enter the XY pixel size in nm and frame interval in seconds
-   from acquisition records, then click **Confirm and save**.
-3. In **2. Object ROIs**, click **Detect ROIs** and inspect the 176 x 176-pixel
-   boxes. Use **Move / Add / Remove** to adjust them.
-4. Review **FineLocNet postprocessing...** and **DBSCAN tracking...**, then click
-   **Run inference + analysis**.
-5. Inspect trajectories, X/Y/Z curves and absolute or cell-relative MSD.
-   **Show** controls object visibility; **Ensemble** selects objects for combined
-   statistics and reports. **Track data** provides point editing and recalculation.
-6. Export an HTML report for the current video or open **Ensemble report** for
-   the selected videos.
+1. Download **Inference Example** from [Google Drive](https://drive.google.com/drive/folders/1h3xguqWiLyuUIEXYEbY8M80CWWL6-i5-?usp=sharing),
+   or put your single- or two-channel TIFF videos (`TYX`, `TCYX` or `CTYX`) in one folder.
+   Click **Choose new data folder...**, select the videos, and keep **Pretrained GPP model** selected.
+2. In **1. Video settings**, choose the **Object channel** and **Cell reference**.
+   For single-channel registration, choose the same channel for both.
+   For absolute MSD only, set **Cell reference** to **None - absolute analysis only**.
+   Enter **XY pixel size (nm)** and **Frame interval (s)**, then click **Confirm and save**.
+3. In **2. Object ROIs**, click **Detect ROIs**. Raise **Gamma** to see dim spots.
+   Lower **Local cutoff** to detect dimmer spots; releasing it replaces the current
+   video's boxes. Use **Move**, **Add**, or **Remove** to adjust the boxes.
+   Click the active tool again to exit editing. Use **Reset** beside either slider
+   to restore its default.
+4. Click **Run inference + analysis**. Use **3. FineLocNet postprocessing...**
+   or **4. DBSCAN tracking...** to adjust settings before running.
+5. Open **3D trajectory**, **X/Y/Z vs frame**, **Absolute MSD**, or **Relative MSD**.
+   Remove unwanted points in **Track data**. Adjust the MSD lag-frame boxes or
+   click **First 25%** to reset the fit window.
+6. Tick **Ensemble** for the objects to include in reports. For one video, use
+   **Track data > Export video HTML report...**. For several videos, open
+   **Ensemble report**, select the videos, and click **Export HTML report...**.
 
-Cell registration supports single- and dual-channel videos.
-Select the **Cell reference** in **Video settings**.
-For a shared single-channel reference, tracked DNA spots are masked using surrounding background.
-Registration corrects XY while preserving inferred Z. Review its scores and overlays.
-
-Use **Re-track this video** to apply updated tracking settings and **Re-register**
-to apply updated registration settings. Confirm revised channel roles and rerun
-inference for that setup; rebuild tracks after changing calibration.
+Use **Re-track this video** after changing tracking settings or calibration.
+Use **Re-register + relative MSD** after changing registration settings or to update
+older cell-relative results. After changing channel assignments, confirm and rerun inference.
 
 ## Train a new model
 
-Prepare a labelled dataset with [GPP Dataset Preparations](../gpp_dataset_preparations/README.md),
-then select its exported `gt_dataset` folder as **GT folder** in **Training**.
-
-1. Choose **GT directly** or **GT + adaptive Gaussian noise**.
-2. For adaptive training, select target videos and review their settings and ROIs
-   in **Inference**. Click **1. Preview six GT examples**, adjust the noise level
-   and click **Update preview** after changes.
-3. Set the GPU, batch size, learning rate, maximum epochs and early-stop patience.
-   Start **2. Train a new network** for direct GT, or
-   **2. Prepare full data + train** for adaptive noise.
-4. Training starts from random weights. The best-validation-loss model is evaluated
-   on the held-out test set and selected automatically in **Inference** after
-   successful evaluation.
+1. Export a `gt_dataset` folder with [GPP Dataset Preparations](../gpp_dataset_preparations/README.md).
+   Open **Training** and select it as **GT folder**.
+2. Choose **GT directly (no added noise)** or **GT + adaptive Gaussian noise**.
+   For adaptive noise, first select target videos and review their ROIs in **Inference**.
+3. Click **1. Preview six GT examples**. For adaptive noise, click **Update preview**
+   after adjusting the noise level.
+4. Set the GPU and training parameters. Click **2. Train a new network** for
+   direct GT or **2. Prepare full data + train** for adaptive noise.
 
 ## Outputs
 
-- Video settings and results are saved in `_finelocnet_results/` inside the
-  target-video folder. Results include ROIs, XYZ coordinates in nm, tracks,
-  registration and MSD tables.
-- Training runs are saved beside the GT folder, with model weights, configuration,
-  logs and held-out test metrics. Keep each checkpoint with its JSON configuration.
-- HTML reports contain images, plots and numerical tables for offline viewing.
+- Find video results in `_finelocnet_results/` inside the video folder.
+- Find training runs beside the GT folder. Keep each checkpoint with its JSON configuration.
 
-Processing messages appear in **Log**. To check the runtime, GPU and bundled model:
+Open **Log** for processing messages. To check your setup, run:
 
 ```bash
 python finelocnet_workbench.py --diagnose

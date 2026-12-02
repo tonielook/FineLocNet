@@ -747,7 +747,9 @@ def export_html_report(
                     )
                 )
         coordinates = coordinate_table(
-            tracks, entry["relative_tracks"], float(meta["frame_interval_s"])
+            entry.get("msd_tracks", tracks),
+            entry["relative_tracks"],
+            float(meta["frame_interval_s"]),
         )
         preview, thumbnails, preview_info = _preview_images(entry)
         video_records = (
@@ -780,6 +782,9 @@ def export_html_report(
                     )
                 ),
             ),
+            "<p>MSD coordinates cover the full video. In the coordinate table, "
+            "<code>msd_filled</code> marks positions added to the saved tracks "
+            "by interpolation or endpoint extension.</p>",
             _image_pair(
                 preview, "Labelled selected objects in " + result.video_path.name
             ),

@@ -93,6 +93,25 @@ class WorkbenchTest(unittest.TestCase):
     def result(self, path=None):
         return self.project.result(path or self.single)
 
+    def wait_for_video(self, window):
+        deadline = time.monotonic() + 10
+        while window._video_worker is not None or window._pending_video is not None:
+            self.application.processEvents()
+            self.assertLess(time.monotonic(), deadline, "Video reader did not finish")
+            time.sleep(0.005)
+        self.assertFalse(window._video_loading)
+
+    def close_window(self, window):
+        if not window.close():
+            self.wait_for_video(window)
+            window.close()
+
+    def open_window(self, *args):
+        window = MainWindow(*args)
+        self.addCleanup(self.close_window, window)
+        self.wait_for_video(window)
+        return window
+
     def save_rois(self, result):
         metadata = result.load_meta()
         metadata.update(
@@ -409,10 +428,58 @@ class WorkbenchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             detect_tiff_modality(zstack)
 
+    def test_local_roi_detection_finds_dim_spots_without_proposing_background_ridges(self):
+        y, x = np.ogrid[:384, :512]
+        rng = np.random.default_rng(42)
+        background = (
+            80
+            + 0.5 * x
+            + 0.04 * y
+            + (2 + 5 * (x < 220)) * rng.standard_normal((16, 384, 512))
+        )
+        bright = 2500 * np.exp(-((y - 85) ** 2 + (x - 105) ** 2) / 72)
+        dim = 24 * np.exp(-((y - 285) ** 2 + (x - 410) ** 2) / 72)
+        stack = background + bright
+        stack[8:] += dim
+        path = self.single.parent / "contrasting_spots.tif"
+
+        def write(frames):
+            tifffile.imwrite(
+                path,
+                frames.astype(np.float32),
+                metadata={"axes": "TYX"},
+                photometric="minisblack",
+            )
+
+        write(stack)
+        self.project.add_video(path)
+        result = self.result(path)
+        rois = pipeline.detect_rois(result)
+        points = np.asarray(result.load_meta()["beads"])[:, :2]
+        np.testing.assert_allclose(points, [[105, 85], [410, 285]], atol=2)
+        self.assertEqual(len(rois), 2)
+        for px, py in points:
+            self.assertTrue(
+                any(
+                    roi.x0 + 30 <= px <= roi.x1 - 30
+                    and roi.y0 + 30 <= py <= roi.y1 - 30
+                    for roi in rois
+                )
+            )
+        pipeline.detect_rois(result, cutoff=25)
+        self.assertEqual(result.load_meta()["n_beads_detected"], 1)
+
+        for frames in (background, np.full((2, 176, 176), 150)):
+            write(frames)
+            self.assertEqual(pipeline.detect_rois(result), [])
+            self.assertEqual(result.load_meta()["beads"], [])
+
     def test_global_normalization_and_roi_frame_indexing(self):
         for path in (self.single, self.dual):
             result = self.result(path)
             acquisition = self.project.videos[str(path)].acquisition()
+            pipeline.detect_rois(result, cutoff=4.25)
+            saved_detection = result.load_meta()
             metadata = result.prepare_data_test(
                 acquisition, rois_override=[Roi(0, 0, 0, 176, [])]
             )
@@ -423,6 +490,11 @@ class WorkbenchTest(unittest.TestCase):
             self.assertEqual(indices["1"]["frame"], 0)
             self.assertEqual(indices["16"]["frame"], 15)
             self.assertEqual(metadata["n_frames"], 16)
+            self.assertEqual(metadata["roi_cutoff_rel"], 4.25)
+            self.assertEqual(metadata["beads"], saved_detection["beads"])
+            self.assertEqual(
+                metadata["roi_detection_method"], saved_detection["roi_detection_method"]
+            )
             self.assertEqual(
                 metadata["cell_channel_index"], 0 if path == self.dual else None
             )
@@ -514,6 +586,63 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(coordinates["time_s"].iloc[0], 0)
         self.assertEqual(coordinates["time_s"].iloc[-1], 7.5)
         self.assertTrue(coordinates["x_rel_nm"].isna().all())
+
+    def test_absolute_msd_uses_the_full_video_after_review_and_on_legacy_reload(self):
+        result = self.result()
+        tracks = self.tracks(result).query("id == 2 and frame in [2, 4]").copy()
+        tracks[["x", "y", "z"]] = [[2.0, 0.0, 0.0], [6.0, 0.0, 0.0]]
+        acquisition = self.project.videos[str(self.single)].acquisition()
+        with mock.patch.object(result, "read_stack", side_effect=AssertionError):
+            reviewed, curves, _ = pipeline.save_cleaned_tracks(
+                result, tracks, acquisition
+            )
+        self.assertEqual(reviewed.frame.tolist(), [2, 4])
+        self.assertEqual(result.load_tracks().frame.tolist(), [2, 4])
+        curve = curves[2]
+        self.assertEqual(curve["lag_frames"].tolist(), list(range(1, 16)))
+        self.assertEqual(curve["n_pairs"].tolist(), list(range(15, 0, -1)))
+        self.assertAlmostEqual(curve["MSD"].iloc[0], 8 / 15)
+        self.assertEqual(curve["MSD"].iloc[-1], 16.0)
+
+        curve.drop(columns=["lag_frames", "n_pairs"]).iloc[:1].to_csv(
+            result.msd_dir / "msd_track_2.csv", index=False
+        )
+        reloaded, _ = pipeline.load_msd(result, reviewed)
+        pd.testing.assert_frame_equal(reloaded[2], curve)
+        chart = self.chart()
+        component = chart._records.query("axis == 'x'").sort_values("lag_frame")
+        np.testing.assert_allclose(component["MSD"], curve["MSD"])
+        self.assertEqual(component["n_pairs"].tolist(), list(range(15, 0, -1)))
+        input_entry = chart._report_inputs[0]
+        coordinates = report.coordinate_table(
+            input_entry["msd_tracks"], None, acquisition.frame_interval_s
+        )
+        self.assertEqual(coordinates["time_s"].iloc[0], 0)
+        self.assertEqual(coordinates.query("not msd_filled")["frame"].tolist(), [2, 4])
+
+    def test_registration_covers_filled_frames_from_video_start(self):
+        result = self.result(self.dual)
+        tracks = self.tracks(result).query("id == 2 and frame in [2, 4]").copy()
+        stack = np.repeat(self.dna[:1], 16, axis=0)
+        with (
+            mock.patch.object(result, "read_stack", return_value=stack),
+            mock.patch.object(result, "read_cell_stack", return_value=stack),
+        ):
+            relative, curves, _ = save_relative_analysis(
+                result,
+                tracks,
+                0.5,
+                100.0,
+                window_size_px=96,
+                max_shift_px=12,
+                transform_model="translation",
+            )
+        self.assertEqual(relative["frame"].tolist(), list(range(1, 17)))
+        self.assertTrue(relative["registration_valid"].all())
+        self.assertEqual(curves[2]["n_pairs"].tolist(), list(range(15, 0, -1)))
+        motion = result.load_cell_motion()
+        self.assertEqual(motion["frame"].iloc[0], 1)
+        self.assertEqual(motion["cell_dx_nm"].iloc[0], 0.0)
 
     def test_pending_calibration_is_excluded_from_reports(self):
         result = self.result()
@@ -636,13 +765,13 @@ class WorkbenchTest(unittest.TestCase):
     def test_gui_edits_and_repeated_isolated_export_during_playback(self):
         result = self.result()
         self.tracks(result)
-        window = MainWindow()
+        window = self.open_window()
         window._open_workspace(self.project)
         errors = []
         window._show_error = errors.append
-        self.addCleanup(window.close)
         window.show()
         window.video_table.selectRow(0)
+        self.wait_for_video(window)
         self.application.processEvents()
         self.assertIsNotNone(window.cur_vr)
         window.remove_points([(2, 3), (2, 4)])
@@ -687,10 +816,10 @@ class WorkbenchTest(unittest.TestCase):
         self.tracks(self.result())
         self.project.processing_options["min_samples"] = 9
         self.project.save()
-        window = MainWindow()
+        window = self.open_window()
         window._open_workspace(self.project)
-        self.addCleanup(window.close)
         window.video_table.selectRow(0)
+        self.wait_for_video(window)
         self.application.processEvents()
         self.assertFalse(window.tracks.empty)
         self.assertEqual(window._processing_options["min_samples"], 9)
@@ -705,9 +834,9 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(window._processing_options["min_samples"], 5)
 
     def test_reopened_adaptive_run_requires_successful_completion(self):
-        window = MainWindow()
+        window = self.open_window()
         window._open_workspace(self.project)
-        self.addCleanup(window.close)
+        self.wait_for_video(window)
         run = self.project.root / "adaptation" / "test-run"
         model = run / "model"
         model.mkdir(parents=True)
@@ -983,8 +1112,7 @@ class WorkbenchTest(unittest.TestCase):
         )
 
     def test_gui_matches_app_v2_layout_and_auto_data_folder(self):
-        window = MainWindow(self.single.parent)
-        self.addCleanup(window.close)
+        window = self.open_window(self.single.parent)
         window.resize(1500, 900)
         window.show()
         self.application.processEvents()
@@ -1039,9 +1167,12 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_legacy_gui_loads_ids_calibration_and_shared_report_selection(self):
         self.legacy_result(self.dual)
-        window = MainWindow(self.single.parent)
-        self.addCleanup(window.close)
+        window = self.open_window(self.single.parent)
         self.assertFalse(window.tracks.empty)
+        relative = pipeline.relative_tracks_for_msd(window.cur_vr, window.tracks)
+        self.assertEqual(len(relative), 32)
+        self.assertEqual(relative["registration_valid"].sum(), 1)
+        self.assertEqual(relative["registration_missing"].sum(), 31)
         self.assertEqual(window.pixel_spin.value(), 100.0)
         self.assertEqual(window.interval_spin.value(), 0.5)
         self.assertEqual(window.video_widget._pixel_size_nm, 100.0)
@@ -1067,9 +1198,9 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_resized_review_canvases_keep_chart_labels_inside_the_canvas(self):
         self.tracks(self.result())
-        window = MainWindow()
-        self.addCleanup(window.close)
+        window = self.open_window()
         window._open_workspace(self.project)
+        self.wait_for_video(window)
         window.show()
         window.tabs.setCurrentWidget(window.msd_widget)
         for width, height in ((1500, 900), (1475, 768)):
@@ -1107,8 +1238,7 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(diagnostic["bundled_model"], "verified")
 
     def test_training_workspace_contains_its_preview_and_shared_log(self):
-        window = MainWindow(self.single.parent)
-        self.addCleanup(window.close)
+        window = self.open_window(self.single.parent)
         self.assertEqual(window.tabs.indexOf(window.training_preview_tab), -1)
         self.assertTrue(
             window.training_workspace.isAncestorOf(window.training_preview_tab)
@@ -1132,8 +1262,7 @@ class WorkbenchTest(unittest.TestCase):
     def test_training_log_follows_progress_without_interrupting_older_message_review(
         self,
     ):
-        window = MainWindow(self.single.parent)
-        self.addCleanup(window.close)
+        window = self.open_window(self.single.parent)
         window.show()
         window.mode_tabs.setCurrentWidget(window.training_workspace)
         window.training_tabs.setCurrentWidget(window.training_log_view)
@@ -1154,8 +1283,7 @@ class WorkbenchTest(unittest.TestCase):
     ):
         from PyQt5 import QtGui
 
-        window = MainWindow(self.single.parent)
-        self.addCleanup(window.close)
+        window = self.open_window(self.single.parent)
         window.resize(1550, 980)
         window.show()
         self.application.processEvents()
@@ -1183,8 +1311,7 @@ class WorkbenchTest(unittest.TestCase):
     def test_background_job_locks_both_workspaces_but_keeps_logs_available(self):
         import time
 
-        window = MainWindow(self.single.parent)
-        self.addCleanup(window.close)
+        window = self.open_window(self.single.parent)
         completed = []
         errors = mock.patch.object(window, "_show_error")
         reported_error = errors.start()
@@ -1231,10 +1358,10 @@ class WorkbenchTest(unittest.TestCase):
             registration_score=1.0,
         )
         motion.to_csv(result.cell_motion_path, index=False)
-        window = MainWindow()
-        self.addCleanup(window.close)
+        window = self.open_window()
         window._open_workspace(self.project)
         window.video_table.selectRow(1)
+        self.wait_for_video(window)
         window.resize(1475, 900)
         window.show()
         self.application.processEvents()
@@ -1304,7 +1431,7 @@ class WorkbenchTest(unittest.TestCase):
         self.assertTrue(
             relative.loc[missing, ["x_rel_nm", "y_rel_nm"]].isna().all().all()
         )
-        curves, _average = pipeline.load_relative_msd(result)
+        curves, _average = pipeline.load_relative_msd(result, relative)
         for identifier, expected in expected_curves.items():
             pd.testing.assert_frame_equal(
                 curves[identifier], expected, check_exact=False, rtol=1e-12
@@ -1340,7 +1467,7 @@ class WorkbenchTest(unittest.TestCase):
             self.assertTrue(missing["registration_missing"].all())
             self.assertFalse(missing["registration_valid"].any())
             self.assertTrue(missing[["x_rel_nm", "y_rel_nm"]].isna().all().all())
-            curves, _average = pipeline.load_relative_msd(result)
+            curves, _average = pipeline.load_relative_msd(result, relative)
             self.assertEqual(set(curves), {2})
             self.assertEqual(
                 result.load_meta()["relative_motion"]["n_unregistered_track_frames"], 16
@@ -1410,8 +1537,7 @@ class WorkbenchTest(unittest.TestCase):
             result,
             gapped,
             self.project.videos[str(self.single)].acquisition(),
-            gap_fill=True,
-            extend_full=True,
+            fill_tracks=True,
         )
         self.assertEqual(len(output), 32)
         self.assertFalse(result.cell_motion_path.exists())
@@ -1424,7 +1550,15 @@ class WorkbenchTest(unittest.TestCase):
         before = result.cell_motion_path.read_bytes()
         original = window.tracks.copy(deep=True)
         window.remove_points([(7, 8)])
-        self.assertEqual(len(result.load_relative_tracks()), 31)
+        self.assertEqual(len(window.tracks), 31)
+        relative = result.load_relative_tracks()
+        self.assertEqual(len(relative), 32)
+        filled = relative.query("id == 7").set_index("frame")
+        self.assertAlmostEqual(
+            filled.loc[8, "x_rel_nm"],
+            (filled.loc[7, "x_rel_nm"] + filled.loc[9, "x_rel_nm"]) / 2,
+        )
+        self.assertTrue(filled.loc[8, "registration_valid"])
         self.assertEqual(
             result.load_meta()["relative_motion"]["n_unregistered_track_frames"], 0
         )
@@ -1501,10 +1635,10 @@ class WorkbenchTest(unittest.TestCase):
         _analysis.save_cleaned_tracks(
             result, tracks, self.project.videos[str(result.video_path)].acquisition()
         )
-        window = MainWindow()
-        self.addCleanup(window.close)
+        window = self.open_window()
         window._open_workspace(self.project)
         window.video_table.selectRow(0)
+        self.wait_for_video(window)
         window.resize(1600, 1000)
         window.show()
         window.tabs.setCurrentWidget(window.xyz_widget)
@@ -1617,14 +1751,12 @@ class WorkbenchTest(unittest.TestCase):
             self.assertLessEqual(right.x1, window.video_widget.canvas.width())
 
     def test_last_and_recent_folders_are_restored_and_explicit_path_wins(self):
-        window = MainWindow(self.single.parent)
-        self.addCleanup(window.close)
+        window = self.open_window(self.single.parent)
         second = self.root / "another-data-folder"
         second.mkdir()
         shutil.copy2(self.single, second / self.single.name)
         window.open_data_folder(second)
-        reopened = MainWindow()
-        self.addCleanup(reopened.close)
+        reopened = self.open_window()
         self.assertEqual(reopened.project.data_folder, second)
         self.assertEqual(reopened.mode_tabs.currentIndex(), 0)
         self.assertEqual(
@@ -1636,8 +1768,7 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(
             reopened._recent_folders, [str(self.single.parent), str(second)]
         )
-        explicit = MainWindow(second)
-        self.addCleanup(explicit.close)
+        explicit = self.open_window(second)
         self.assertEqual(explicit.project.data_folder, second)
         before = list(explicit._recent_folders)
         with self.assertRaisesRegex(ValueError, "does not exist"):
@@ -1651,8 +1782,7 @@ class WorkbenchTest(unittest.TestCase):
         self.preferences.setValue("recentDataFolders", [missing])
         errors = []
         with mock.patch.object(MainWindow, "_show_error", side_effect=errors.append):
-            window = MainWindow()
-        self.addCleanup(window.close)
+            window = self.open_window()
         self.assertIsNone(window.project)
         self.assertEqual(len(errors), 1)
         self.assertIn("does not exist", errors[0])
@@ -1664,8 +1794,7 @@ class WorkbenchTest(unittest.TestCase):
         self.preferences.setValue("recentDataFolders", 123)
         errors.clear()
         with mock.patch.object(MainWindow, "_show_error", side_effect=errors.append):
-            invalid = MainWindow()
-        self.addCleanup(invalid.close)
+            invalid = self.open_window()
         self.assertIsNone(invalid.project)
         self.assertEqual(len(errors), 1)
         self.assertIn("invalid format", errors[0])
@@ -1804,8 +1933,7 @@ class WorkbenchTest(unittest.TestCase):
         self,
     ):
         path, _weights, _payload = self.original_checkpoint()
-        window = MainWindow()
-        self.addCleanup(window.close)
+        window = self.open_window()
         with mock.patch.object(
             QtWidgets.QFileDialog, "getOpenFileName", return_value=(str(path), "")
         ) as browse:
@@ -1817,8 +1945,7 @@ class WorkbenchTest(unittest.TestCase):
         self.assertIn(path.parent.name, window.model_combo.itemText(index))
         self.assertEqual(window._model_config().checkpoint_path, str(path))
         self.assertIn(str(path), window._recent_models)
-        reopened = MainWindow()
-        self.addCleanup(reopened.close)
+        reopened = self.open_window()
         reopened.select_model_entry(reopened.model_combo.findData(str(path)))
         self.assertEqual(reopened._model_config().checkpoint_path, str(path))
 

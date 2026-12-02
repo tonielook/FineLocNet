@@ -30,7 +30,10 @@ from .report import export_html_report_subprocess
 from .roi import CUTOFF_REL
 from .storage import DEFAULT_PIXEL_SIZE_NM
 from .track_editing import detect_jump_outliers
+from .tracking import fill_track_gaps
+from .view_data import VideoReader, VideoView
 from .viewer import (
+    DEFAULT_DISPLAY_GAMMA,
     EnsembleWidget,
     RegistrationSettingsDialog,
     RelativeMSDWidget,
@@ -39,13 +42,14 @@ from .viewer import (
 
 
 OPERATION_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, ImportError)
+ROI_CUTOFF_SCALE = 100
+LOW_ROI_CUTOFF = 2
+GAMMA_SCALE = 10
 DEFAULT_PROCESSING_OPTIONS = {
     "eps_px": 12.0,
     "min_samples": 5,
     "min_age": 3,
     "z_weight": 0.0,
-    "gap_fill": False,
-    "extend_full": False,
 }
 
 
@@ -88,6 +92,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self._removed_points = []
         self._job = None
         self._loading = False
+        self._video_loading = False
+        self._video_generation = 0
+        self._video_worker = None
+        self._pending_video = None
+        self._video_reader = VideoReader()
+        self._gamma_video_key = None
+        self._closing = False
+        self._video_timer = QtCore.QTimer(self)
+        self._video_timer.setSingleShot(True)
+        self._video_timer.setInterval(40)
+        self._video_timer.timeout.connect(self._start_video_load)
         self._prepared_run = None
         self._preview_pixmaps = []
         self._trained_checkpoint = None
@@ -223,7 +238,9 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Expanding
         )
         self.video_table.currentCellChanged.connect(
-            lambda row, _column, _old_row, _old_column: self._invoke(self.load_row, row)
+            lambda row, _column, old_row, _old_column: (
+                self._invoke(self.load_row, row) if row != old_row else None
+            )
         )
         self.video_table.itemSelectionChanged.connect(self._selection_changed)
         inputs.addWidget(self.video_table, 1)
@@ -299,7 +316,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dbscan_settings_button = self._button(
             "4. DBSCAN tracking...",
             lambda: self.processing_settings("tracking"),
-            "Group detections into object tracks and configure optional interpolation.",
+            "Group detections into object tracks. MSD fills missing frames automatically.",
         )
         self.sidebar.setMinimumWidth(420)
         self.sidebar.setMaximumWidth(420)
@@ -309,7 +326,6 @@ class MainWindow(QtWidgets.QMainWindow):
         outer.addWidget(self.sidebar)
 
         self.tabs = QtWidgets.QTabWidget()
-        self.roi_cutoff_spin = self._double_spin(0.5, 10.0, 2, CUTOFF_REL)
         self.detect_button = self._button("Detect ROIs", self.detect_selected)
         self.localize_button = self._button(
             "Run inference + analysis",
@@ -334,21 +350,86 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.video_widget = VideoWidget()
         roi_controls = self.video_widget.roi_controls.layout()
-        roi_detection = QtWidgets.QHBoxLayout()
-        roi_detection.addWidget(QtWidgets.QLabel("Cutoff:"))
-        roi_detection.addWidget(self.roi_cutoff_spin)
-        roi_detection.addWidget(self.detect_button, 1)
-        roi_detection.addWidget(
+        roi_settings = QtWidgets.QGridLayout()
+        roi_settings.setColumnStretch(1, 1)
+        self.roi_cutoff_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.roi_cutoff_slider.setRange(50, 30 * ROI_CUTOFF_SCALE)
+        self.roi_cutoff_slider.setSingleStep(10)
+        self.roi_cutoff_slider.setPageStep(ROI_CUTOFF_SCALE)
+        self.roi_cutoff_slider.setTracking(False)
+        self.roi_cutoff_slider.setToolTip(
+            "Lower to find dimmer spots. Release to replace this video's ROI boxes."
+        )
+        self.roi_cutoff_value = QtWidgets.QLabel()
+        self._restore_roi_cutoff(CUTOFF_REL)
+        self.roi_cutoff_slider.valueChanged.connect(self._roi_cutoff_changed)
+        self.roi_cutoff_slider.sliderMoved.connect(self._show_roi_cutoff)
+        self.roi_cutoff_reset_button = self._button(
+            "Reset",
+            lambda: self.roi_cutoff_slider.setValue(round(CUTOFF_REL * ROI_CUTOFF_SCALE)),
+            f"Restore the default cutoff ({CUTOFF_REL:g}) and update ROIs.",
+        )
+        self.gamma_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.gamma_slider.setRange(1, 5 * GAMMA_SCALE)
+        self.gamma_slider.setTracking(False)
+        self.gamma_slider.setToolTip(
+            "Move right to brighten dim detail in both previews. Display only."
+        )
+        self.gamma_value = QtWidgets.QLabel()
+        self.gamma_reset_button = self._button(
+            "Reset", self._reset_preview_gamma, "Restore gamma to 1.0."
+        )
+        self.gamma_slider.valueChanged.connect(self._preview_gamma_changed)
+        self.gamma_slider.sliderMoved.connect(
+            lambda value: self.gamma_value.setText(f"{value / GAMMA_SCALE:.1f}")
+        )
+        self._reset_preview_gamma()
+        for row, (title, slider, readout, reset) in enumerate(
+            (
+                ("Gamma", self.gamma_slider, self.gamma_value, self.gamma_reset_button),
+                (
+                    "Local cutoff",
+                    self.roi_cutoff_slider,
+                    self.roi_cutoff_value,
+                    self.roi_cutoff_reset_button,
+                ),
+            )
+        ):
+            label = QtWidgets.QLabel(title)
+            label.setBuddy(slider)
+            slider.setAccessibleName(title)
+            reset.setAccessibleName(f"Reset {title.lower()}")
+            readout.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+            roi_settings.addWidget(label, row, 0)
+            roi_settings.addWidget(slider, row, 1)
+            roi_settings.addWidget(readout, row, 2)
+            roi_settings.addWidget(reset, row, 3)
+
+        roi_actions = self.video_widget.roi_actions
+        roi_actions.insertWidget(0, self.detect_button)
+        roi_actions.insertWidget(
+            1,
             self._info(
                 "Detect and review ROIs",
-                "The cutoff multiplier controls detection on the object-channel maximum projection: "
-                f"lower values find more/dimmer peaks; higher values keep stronger peaks. Default: {CUTOFF_REL}.\n"
-                "Detection applies to selected videos and replaces their saved ROI boxes. "
-                "Move, add and remove edit the current video's right preview. Select Inspect when finished.\n"
-                "ROIs stay 176 x 176 to match FineLocNet. Review them before inference.",
+                "For each pixel, detection takes the highest value across all frames of the "
+                "object channel. It smooths this projection, subtracts a broader background, "
+                "and looks for peaks that stand above their surroundings in both directions.\n\n"
+                "The cutoff is measured against local noise, so a dim spot can be found "
+                "even when another part of the field is very bright. Start at the default "
+                f"({CUTOFF_REL:g}); lower it for dimmer spots or raise it to reject weak candidates. "
+                "Zero accepted peaks means there are no automatic boxes to review.\n\n"
+                "Nearby peaks are grouped into 176 x 176 boxes where they fit. Releasing "
+                "Local cutoff replaces the current video's ROI boxes, including manual "
+                "edits. Below 2, detection may take longer and asks before starting. "
+                "Detect ROIs applies the cutoff to all selected videos. The cutoff row's "
+                "Reset restores the default.\n\n"
+                "Before tracking, green crosses mark proposed spot centers. Raise Gamma "
+                "to see dim detail in both panes; its Reset restores 1.0. Gamma changes "
+                "the display only. Use Move, Add or Remove in the right pane and click "
+                "the active tool again to exit editing.",
             )
         )
-        roi_controls.insertLayout(0, roi_detection)
+        roi_controls.insertLayout(0, roi_settings)
         self.video_widget.layout().removeWidget(self.video_widget.roi_controls)
         inference_layout.addWidget(self.video_widget.roi_controls)
         inference_layout.addWidget(self.processing_settings_button)
@@ -1112,8 +1193,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.preset_combo.currentData() == "bead_noise":
             self._invalidate_training_preview()
         self._processing_options = {
-            **DEFAULT_PROCESSING_OPTIONS,
-            **project.processing_options,
+            key: project.processing_options.get(key, value)
+            for key, value in DEFAULT_PROCESSING_OPTIONS.items()
         }
         pipeline.set_registration_options(
             {
@@ -1145,12 +1226,23 @@ class MainWindow(QtWidgets.QMainWindow):
             )
 
     def _clear_review(self):
+        self._video_generation += 1
+        self._pending_video = None
+        self._video_timer.stop()
+        if self._video_worker is not None:
+            self._video_worker.requestInterruption()
+        self._video_loading = False
+        self._video_reader = VideoReader()
+        self.statusBar().clearMessage()
         self.cur_vr = None
         self.tracks = pd.DataFrame(columns=["frame", "id", "x", "y", "z"])
         self.selected_beads = set()
         self._removed_points = []
         self.video_widget.timer.stop()
-        self.video_widget.set_data(None, None, self.tracks, [])
+        self._gamma_video_key = None
+        with self.video_widget.batch_update():
+            self.video_widget.set_data(None, None, self.tracks, [])
+            self._reset_preview_gamma()
         self.bead_list.clear()
         self.ensemble_bead_list.clear()
         self.dna_status.setText("0 / 0 included")
@@ -1286,12 +1378,22 @@ class MainWindow(QtWidgets.QMainWindow):
         return self.project.result(path)
 
     def load_row(self, row):
-        if self._loading or row < 0 or self.project is None:
+        if self._loading or self._closing or row < 0 or self.project is None:
             return
         item = self.video_table.item(row, 0)
         if item is None:
             return
         path = item.data(QtCore.Qt.UserRole)
+        try:
+            self._load_video_settings(path)
+        except OPERATION_ERRORS:
+            self._clear_review()
+            self._update_enabled()
+            raise
+        self._removed_points = []
+        self._reload_current()
+
+    def _load_video_settings(self, path):
         settings = self.project.videos[path]
         modality = detect_tiff_modality(path)
         self.dna_combo.blockSignals(True)
@@ -1317,11 +1419,6 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.interval_spin.setValue(settings.frame_interval_s or 0)
         self.cur_vr = self.project.result(path)
-        self.roi_cutoff_spin.setValue(
-            float(self.cur_vr.load_meta().get("roi_cutoff_rel", CUTOFF_REL))
-        )
-        self._removed_points = []
-        self._reload_current()
 
     def _refresh_cell_channels(self):
         selected = self.cell_combo.currentData()
@@ -1344,6 +1441,8 @@ class MainWindow(QtWidgets.QMainWindow):
             )
 
     def save_setup(self):
+        if self._video_loading:
+            raise ValueError("Wait for the selected video to finish loading.")
         if not self.selected_videos():
             raise ValueError("Select the videos whose setup should be confirmed.")
         updates = []
@@ -1562,15 +1661,6 @@ class MainWindow(QtWidgets.QMainWindow):
             if section == "tracking":
                 fields[key] = widget
                 form.addRow(label + ":", widget)
-        gap = QtWidgets.QCheckBox("Interpolate missing internal frames")
-        gap.setChecked(self._processing_options["gap_fill"])
-        extend = QtWidgets.QCheckBox("Also extend endpoints to the full video")
-        extend.setChecked(self._processing_options["extend_full"])
-        extend.setEnabled(gap.isChecked())
-        gap.toggled.connect(extend.setEnabled)
-        if section == "tracking":
-            form.addRow(gap)
-            form.addRow(extend)
         post_fields = {}
         for key, label, minimum, maximum, decimals in (
             ("postpro_thresh", "Voxel intensity threshold", 0, 100000, 3),
@@ -1600,11 +1690,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 for key, widget in fields.items()
             }
             if section == "tracking":
-                self._processing_options.update(
-                    tracking_values,
-                    gap_fill=gap.isChecked(),
-                    extend_full=gap.isChecked() and extend.isChecked(),
-                )
+                self._processing_options.update(tracking_values)
                 self.project.processing_options = dict(self._processing_options)
             values = {
                 key: int(widget.value())
@@ -1617,25 +1703,86 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.project.postprocessing_options = values
             self.project.save()
 
+    def _preview_gamma_changed(self, value: int):
+        gamma = value / GAMMA_SCALE
+        self.gamma_value.setText(f"{gamma:.1f}")
+        self.video_widget.set_display_gamma(gamma)
+
+    def _reset_preview_gamma(self):
+        self.gamma_slider.setValue(round(DEFAULT_DISPLAY_GAMMA * GAMMA_SCALE))
+
+    def _show_roi_cutoff(self, value: int):
+        self.roi_cutoff_value.setText(f"{value / ROI_CUTOFF_SCALE:.2f}")
+
+    def _restore_roi_cutoff(self, cutoff: float):
+        with QtCore.QSignalBlocker(self.roi_cutoff_slider):
+            self.roi_cutoff_slider.setValue(round(cutoff * ROI_CUTOFF_SCALE))
+        self._show_roi_cutoff(self.roi_cutoff_slider.value())
+
+    def _roi_cutoff_changed(self, value: int):
+        self._show_roi_cutoff(value)
+        if self.roi_cutoff_slider.isEnabled() and self.cur_vr is not None:
+            self._invoke(self._detect_current_rois, self.cur_vr)
+
+    def _detect_current_rois(self, result):
+        cutoff = self.roi_cutoff_slider.value() / ROI_CUTOFF_SCALE
+        if cutoff < LOW_ROI_CUTOFF and not self._confirm(
+            "Use a low ROI cutoff?",
+            f"A cutoff below {LOW_ROI_CUTOFF:g} may find many candidates and take "
+            "longer. Continue and replace this video's ROI boxes?",
+        ):
+            metadata = result.load_meta()
+            self._restore_roi_cutoff(float(metadata.get("roi_cutoff_rel", CUTOFF_REL)))
+            return
+        self._detect_roi_targets([result])
+
     def detect_selected(self):
-        targets = self._selected_ready()
-        cutoff = self.roi_cutoff_spin.value()
-        if any(result.load_rois() for result, _acquisition in targets):
+        targets = [result for result, _acquisition in self._selected_ready()]
+        if any(result.load_rois() for result in targets):
             if not self._confirm(
                 "Replace ROI boxes?",
                 "Detection replaces the saved ROI boxes for every selected video. Existing inference results remain unchanged until you run inference again.",
             ):
                 return
+        self._detect_roi_targets(targets)
+
+    def _detect_roi_targets(self, targets):
+        cutoff = self.roi_cutoff_slider.value() / ROI_CUTOFF_SCALE
+        current_root = self.cur_vr.root if self.cur_vr is not None else None
+        current_stack = self.video_widget.dna_stack
+        generation = self._video_generation
         if self.preset_combo.currentData() == "bead_noise":
             self._invalidate_training_preview()
 
         def operation(progress):
-            for result, _acquisition in targets:
+            current_rois = None
+            for result in targets:
                 progress(f"{result.stem}: detecting object ROIs.")
-                pipeline.detect_rois(result, cutoff=cutoff)
-            return None
+                is_current = result.root == current_root
+                rois = pipeline.detect_rois(
+                    result, cutoff=cutoff, stack=current_stack if is_current else None
+                )
+                if is_current:
+                    current_rois = (rois, result.load_meta().get("beads", ()))
+                if rois:
+                    progress(f"{result.stem}: {len(rois)} ROI boxes ready for review.")
+                else:
+                    progress(
+                        f"{result.stem}: no peaks passed the local cutoff. "
+                        "Lower the cutoff and try again, or add boxes in the right preview."
+                    )
+            return current_rois
 
-        self._start_job("Detecting object ROIs", operation, self._refresh_after_job)
+        def display(current_rois):
+            self.refresh_inputs()
+            if current_rois is not None and generation == self._video_generation:
+                rois, beads = current_rois
+                self.video_widget.set_detected_rois(
+                    rois, beads if self.tracks.empty else ()
+                )
+            self.log("Operation completed.")
+
+        self._start_job("Detecting object ROIs", operation, display)
 
     def process_selected(self):
         targets = self._selected_ready()
@@ -1720,7 +1867,12 @@ class MainWindow(QtWidgets.QMainWindow):
         )
 
     def save_rois(self, rois):
-        if self._loading or self.cur_vr is None or self._job is not None:
+        if (
+            self._loading
+            or self._video_loading
+            or self.cur_vr is None
+            or self._job is not None
+        ):
             return
         metadata = self.cur_vr.load_meta()
         metadata.update(
@@ -1739,62 +1891,135 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log(f"{self.cur_vr.stem}: saved {len(rois)} reviewed ROIs.")
 
     def _reload_current(self):
-        if self.cur_vr is None:
+        if self.cur_vr is None or self._closing:
             return
+        self._video_generation += 1
+        self._pending_video = (self._video_generation, self.cur_vr)
+        self._video_loading = True
+        message = f"Loading {self.cur_vr.video_path.name}..."
+        self.video_widget.begin_loading(message)
+        self.statusBar().showMessage(message)
+        if self._video_worker is not None:
+            self._video_worker.requestInterruption()
+        self._video_timer.start()
+        self._update_enabled()
+
+    def _start_video_load(self):
+        if (
+            self._video_worker is not None
+            or self._pending_video is None
+            or self._closing
+        ):
+            return
+        generation, result = self._pending_video
+        self._pending_video = None
+        reader = self._video_reader
+        worker = JobThread(
+            lambda progress: reader.read(
+                result, progress, QtCore.QThread.currentThread().isInterruptionRequested
+            ),
+            self,
+        )
+        self._video_worker = worker
+        worker.progress.connect(
+            lambda message: self.statusBar().showMessage(message)
+            if generation == self._video_generation and not self._closing
+            else None
+        )
+        worker.completed.connect(lambda data: self._video_loaded(generation, data))
+        worker.failed.connect(lambda message: self._video_failed(generation, message))
+        worker.finished.connect(self._video_finished)
+        worker.start()
+
+    def _video_loaded(self, generation, data):
+        if generation != self._video_generation or self._closing:
+            return
+        try:
+            self._apply_video(data)
+        except OPERATION_ERRORS:
+            self._video_failed(generation, traceback.format_exc())
+            return
+        self._video_loading = False
+        self.statusBar().showMessage(f"Ready: {self.cur_vr.video_path.name}")
+        self._update_enabled()
+
+    def _video_failed(self, generation, message):
+        if generation != self._video_generation or self._closing:
+            return
+        self._clear_review()
+        self.statusBar().showMessage("Video loading failed. See Log for details.")
+        self._update_enabled()
+        self._show_error(message)
+
+    def _video_finished(self):
+        worker = self._video_worker
+        self._video_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._closing:
+            QtCore.QTimer.singleShot(0, self.close)
+        elif self._pending_video is not None:
+            self._video_timer.start()
+
+    def _apply_video(self, data: VideoView):
         self._loading = True
         try:
-            result = self.cur_vr
-            metadata = result.load_meta()
-            stack = result.read_stack()
-            modality = result.modality
-            tracks = result.load_tracks()
-            self.tracks = (
-                tracks
-                if tracks is not None
-                else pd.DataFrame(columns=["frame", "id", "x", "y", "z"])
-            )
-            self.selected_beads = set(self.tracks["id"].astype(int))
-            pixel = metadata.get("pixel_size_nm")
-            if pixel is not None and float(pixel) > 0:
-                self.video_widget.set_pixel_size(float(pixel))
-            self.video_widget.set_data(
-                stack, result.load_detections(), self.tracks, result.load_rois()
-            )
-            self.video_widget.set_channel_stacks(
-                stack,
-                result.read_cell_stack(),
-                modality.dna_channel_name,
-                (
-                    modality.cell_channel_name + " (shared reference)"
-                    if modality.has_cell_reference and not modality.is_dual_channel
-                    else modality.cell_channel_name
-                ),
-                shared_reference=modality.has_cell_reference
-                and not modality.is_dual_channel,
-            )
-            relative = result.load_relative_tracks()
-            self.video_widget.set_relative_data(relative, result.load_cell_motion())
-            for widget in (self.msd_widget, self.relative_msd_widget):
-                widget.set_alpha_settings(
-                    metadata.get("msd_alpha_mode", "auto"),
-                    float(metadata.get("msd_fixed_alpha", 1.0)),
+            with self.video_widget.batch_update():
+                metadata = data.metadata
+                modality = data.modality
+                cutoff = float(metadata.get("roi_cutoff_rel", CUTOFF_REL))
+                self._restore_roi_cutoff(cutoff)
+                if self._gamma_video_key != self.cur_vr.root:
+                    self._gamma_video_key = self.cur_vr.root
+                    self._reset_preview_gamma()
+                self.tracks = data.tracks
+                self.selected_beads = set(self.tracks["id"].astype(int))
+                pixel = metadata.get("pixel_size_nm")
+                if pixel is not None and float(pixel) > 0:
+                    self.video_widget.set_pixel_size(float(pixel))
+                self.video_widget.set_data(
+                    data.stack,
+                    data.detections,
+                    self.tracks,
+                    data.rois,
+                    limits=data.limits,
+                    beads=metadata.get("beads", ()) if self.tracks.empty else (),
                 )
-            self._populate_dna()
-            self._refresh_charts()
-            self.bead_table.set_undo_enabled(
-                bool(self._removed_points), len(self._removed_points)
-            )
+                self.video_widget.set_channel_stacks(
+                    data.stack,
+                    data.cell_stack,
+                    modality.dna_channel_name,
+                    (
+                        modality.cell_channel_name + " (shared reference)"
+                        if modality.has_cell_reference and not modality.is_dual_channel
+                        else modality.cell_channel_name
+                    ),
+                    shared_reference=modality.has_cell_reference
+                    and not modality.is_dual_channel,
+                    limits=data.limits,
+                )
+                for widget in (self.msd_widget, self.relative_msd_widget):
+                    widget.set_alpha_settings(
+                        metadata.get("msd_alpha_mode", "auto"),
+                        float(metadata.get("msd_fixed_alpha", 1.0)),
+                        redraw=False,
+                    )
+                self._populate_dna(data.included)
+                self._refresh_charts(data)
+                self.bead_table.set_undo_enabled(
+                    bool(self._removed_points), len(self._removed_points)
+                )
             if metadata.get("calibration_pending"):
                 self.log(
                     "Calibration changed: rebuild tracks before exporting this video."
                 )
         finally:
             self._loading = False
-        self._update_enabled()
 
-    def _populate_dna(self):
+    def _populate_dna(self, included=None):
         identifiers = sorted(self.tracks["id"].astype(int).unique())
-        included = self.cur_vr.load_ensemble_bead_ids(identifiers)
+        if included is None:
+            included = self.cur_vr.load_ensemble_bead_ids(identifiers)
         focus = self.video_widget.active_dna_id
         if focus not in identifiers:
             focus = identifiers[0] if identifiers else None
@@ -1830,7 +2055,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.video_widget.set_active_dna_id(item.data(QtCore.Qt.UserRole))
 
     def _dna_changed(self, _item, ensemble=False):
-        if self._loading or self.cur_vr is None:
+        if self._loading or self._video_loading or self.cur_vr is None:
             return
         widget = self.ensemble_bead_list if ensemble else self.bead_list
         selected = {
@@ -1865,7 +2090,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._populate_dna()
         self._refresh_charts()
 
-    def _refresh_charts(self):
+    def _refresh_charts(self, data: VideoView | None = None):
         if self.cur_vr is None:
             return
         frame = self.video_widget.cur_frame
@@ -1873,19 +2098,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.video_widget.set_tracks(self.tracks)
         self.video_widget.set_selected_beads(selected)
         self.bead_table.set_data(self.tracks, selected, frame)
-        self.trajectory_widget.set_data(self.tracks, selected, frame)
-        self.xyz_widget.set_data(self.tracks, selected, frame)
-        metadata = self.cur_vr.load_meta()
+        metadata = self.cur_vr.load_meta() if data is None else data.metadata
         shape = metadata.get("frame_shape")
         if shape and metadata.get("pixel_size_nm"):
             self.trajectory_widget.set_fov(
-                shape[1], shape[0], float(metadata["pixel_size_nm"])
+                shape[1], shape[0], float(metadata["pixel_size_nm"]), redraw=False
             )
-        per_track, average = pipeline.load_msd(self.cur_vr)
-        self.msd_widget.show_msd(
-            per_track, average, selected=selected, tracks=self.tracks
+        self.trajectory_widget.set_data(self.tracks, selected, frame)
+        self.xyz_widget.set_data(self.tracks, selected, frame)
+        per_track, average = (
+            pipeline.load_msd(self.cur_vr, self.tracks) if data is None else data.msd
         )
-        relative = self.cur_vr.load_relative_tracks()
+        self.msd_widget.show_msd(
+            per_track,
+            average,
+            selected=selected,
+            tracks=fill_track_gaps(self.tracks, self.cur_vr.n_frames),
+        )
+        relative = (
+            pipeline.relative_tracks_for_msd(self.cur_vr, self.tracks)
+            if data is None
+            else data.relative
+        )
         relative_available = relative is not None and not relative.empty
         relative_index = self.tabs.indexOf(self.relative_msd_widget)
         self.tabs.setTabEnabled(relative_index, relative_available)
@@ -1895,14 +2129,20 @@ class MainWindow(QtWidgets.QMainWindow):
             if relative_available
             else "Requires a cell channel and completed registration.",
         )
-        relative_curves, relative_average = pipeline.load_relative_msd(self.cur_vr)
+        relative_curves, relative_average = (
+            pipeline.load_relative_msd(self.cur_vr, relative)
+            if data is None
+            else data.relative_msd
+        )
         self.relative_msd_widget.show_msd(
             relative_curves,
             relative_average,
             selected=selected,
             tracks=relative,
         )
-        self.video_widget.set_relative_data(relative, self.cur_vr.load_cell_motion())
+        self.video_widget.set_relative_data(
+            relative, self.cur_vr.load_cell_motion() if data is None else data.cell_motion
+        )
 
     def _frame_picked(self, frame):
         self.video_widget.set_current_frame(frame, emit=True)
@@ -1912,7 +2152,7 @@ class MainWindow(QtWidgets.QMainWindow):
             widget.set_current_frame(frame)
 
     def save_alpha(self, mode, value):
-        if self._loading or self.cur_vr is None:
+        if self._loading or self._video_loading or self.cur_vr is None:
             return
         metadata = self.cur_vr.load_meta()
         metadata.update(msd_alpha_mode=mode, msd_fixed_alpha=float(value))
@@ -1923,6 +2163,8 @@ class MainWindow(QtWidgets.QMainWindow):
             widget.blockSignals(False)
 
     def _require_current(self):
+        if self._video_loading:
+            raise ValueError("Wait for the selected video to finish loading.")
         if self.cur_vr is None:
             raise ValueError("Select a video first.")
         if self.cur_vr.load_meta().get("calibration_pending"):
@@ -1973,25 +2215,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self._require_current()
         if not self._confirm(
             "Interpolate and extend tracks?",
-            "Missing internal positions will be linearly interpolated. "
-            "Endpoints are held constant to extend tracks to all video frames. "
-            "These positions are not new observations. Positions without a saved "
+            "Save the full-video positions used for MSD in the editable tracks? "
+            "Missing internal positions are interpolated and endpoints held constant. "
+            "Positions without a saved "
             "cell transform are excluded from relative MSD until Re-register is run. "
             "This clears the removal Undo history.",
         ):
             return
-        self._save_edits(gap_fill=True, extend_full=True)
+        self._save_edits(fill_tracks=True)
         self._removed_points = []
         self.bead_table.set_undo_enabled(False)
 
-    def _save_edits(self, gap_fill=False, extend_full=False):
+    def _save_edits(self, fill_tracks=False):
         acquisition = self.project.videos[str(self.cur_vr.video_path)].acquisition()
         self.tracks, _, _ = pipeline.save_cleaned_tracks(
             self.cur_vr,
             self.tracks,
             acquisition,
-            gap_fill,
-            extend_full,
+            fill_tracks=fill_tracks,
             progress=self.log,
         )
         self.selected_beads.intersection_update(set(self.tracks["id"].astype(int)))
@@ -2402,6 +2643,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _start_job(self, description, operation, success):
         if self._job is not None:
             raise RuntimeError("Wait for the current operation to finish.")
+        if self._video_loading:
+            raise RuntimeError("Wait for the selected video to finish loading.")
         self.log(description)
         job = JobThread(operation, self)
         self._job = job
@@ -2451,7 +2694,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not hasattr(self, "prepare_button"):
             return
         opened = self.project is not None
-        selected = opened and bool(self.selected_videos())
+        selected_paths = self.selected_videos()
+        selected = opened and bool(selected_paths)
         for widget in (
             self.processing_settings_button,
             self.dbscan_settings_button,
@@ -2461,25 +2705,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_folder_button.setEnabled(
             opened and self.project.data_folder is not None
         )
-        self.setup_group.setEnabled(selected)
-        ready = selected and all(
-            self.project.videos[path].roles_confirmed
-            and self.project.videos[path].pixel_size_nm is not None
-            and self.project.videos[path].pixel_size_nm > 0
-            and self.project.videos[path].frame_interval_s is not None
-            and self.project.videos[path].frame_interval_s > 0
-            for path in self.selected_videos()
-        )
+        self.setup_group.setEnabled(selected and not self._video_loading)
+        def configured(path):
+            settings = self.project.videos[path]
+            return (
+                settings.roles_confirmed
+                and settings.pixel_size_nm is not None
+                and settings.pixel_size_nm > 0
+                and settings.frame_interval_s is not None
+                and settings.frame_interval_s > 0
+            )
+
+        ready = selected and all(configured(path) for path in selected_paths)
         has_rois = ready and all(
             self.project.result(path).load_meta().get("rois")
-            for path in self.selected_videos()
+            for path in selected_paths
         )
-        self.detect_button.setEnabled(ready)
-        self.localize_button.setEnabled(has_rois)
-        self.roi_cutoff_spin.setEnabled(ready)
+        self.detect_button.setEnabled(ready and not self._video_loading)
+        self.localize_button.setEnabled(has_rois and not self._video_loading)
+        preview_ready = (
+            self.cur_vr is not None and not self._video_loading and self._job is None
+        )
+        cutoff_ready = preview_ready and configured(str(self.cur_vr.video_path))
+        self.roi_cutoff_slider.setEnabled(cutoff_ready)
+        self.roi_cutoff_reset_button.setEnabled(cutoff_ready)
+        self.gamma_slider.setEnabled(preview_ready)
+        self.gamma_reset_button.setEnabled(preview_ready)
+        self.video_widget.roi_controls.setEnabled(not self._video_loading)
+        self.video_widget.setEnabled(not self._video_loading and self._job is None)
+        self.analysis_panel.setEnabled(not self._video_loading and self._job is None)
         direct = self.preset_combo.currentData() == "direct_gt"
         self.prepare_button.setEnabled(
-            bool(self.source_data_edit.text().strip()) and (direct or has_rois)
+            bool(self.source_data_edit.text().strip())
+            and (direct or has_rois)
+            and not self._video_loading
         )
         self.adaptive_noise_group.setEnabled(self._job is None)
         self.noise_snr_slider.setEnabled(self._detected_noise_snr is not None)
@@ -2489,6 +2748,7 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.train_button.setEnabled(
             self._prepared_run is not None
+            and not self._video_loading
             and training_model_directory(self._prepared_run).name == "model"
             and not any(
                 (training_model_directory(self._prepared_run) / name).exists()
@@ -2500,8 +2760,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 )
             )
         )
-        available = self.cur_vr is not None and not self.tracks.empty
-        has_cell = self.cur_vr is not None and self.cur_vr.modality.has_cell_reference
+        available = (
+            self.cur_vr is not None and not self._video_loading and not self.tracks.empty
+        )
+        has_cell = (
+            self.cur_vr is not None
+            and not self._video_loading
+            and self.cur_vr.modality.has_cell_reference
+        )
         self.video_widget.registration_settings_button.setEnabled(has_cell)
         self.video_widget.registration_run_button.setEnabled(
             available
@@ -2548,6 +2814,18 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             event.ignore()
             return
+        self._closing = True
+        self._video_loading = False
+        self._pending_video = None
+        self._video_timer.stop()
+        self._video_generation += 1
+        if self._video_worker is not None:
+            self._video_worker.requestInterruption()
+            self.setEnabled(False)
+            self.statusBar().showMessage("Closing after the video reader finishes...")
+            event.ignore()
+            return
+        self._video_reader = VideoReader()
         self.video_widget.release_resources()
         super().closeEvent(event)
 

@@ -10,6 +10,7 @@ from matplotlib.figure import Figure
 import matplotlib.patches as mpatches
 import matplotlib.cm as cm
 from .storage import DEFAULT_PIXEL_SIZE_NM
+from .tracking import msd_curve
 
 
 def bead_color(bead_id: int):
@@ -373,7 +374,7 @@ class MSDWidget(QtWidgets.QWidget):
         )
         self.fit_default_btn = QtWidgets.QPushButton("First 25%")
         self.fit_default_btn.setToolTip(
-            "Reset fit window to lag 1 through first 25% of lags."
+            "Reset fit window to the first 25% of available lags."
         )
         self.fit_default_btn.clicked.connect(self._reset_fit_window)
         bar.addWidget(self.fit_start_spin)
@@ -439,7 +440,7 @@ class MSDWidget(QtWidgets.QWidget):
         self._avg_msd: Optional[pd.DataFrame] = None
         self._tracks: Optional[pd.DataFrame] = None
         self._selected: Optional[set] = None
-        self._max_lag = 1
+        self._lag_times = {1: 0.0}
         self._updating_fit_spins = False
         self._drag_fit_x0 = None
         self.canvas.mpl_connect("pick_event", self._on_pick)
@@ -451,7 +452,28 @@ class MSDWidget(QtWidgets.QWidget):
         self.alpha_spin.valueChanged.connect(self._on_alpha_changed)
 
     def _show_formula(self):
-        html = "<h3>Mean squared displacement (MSD)</h3><p>Positions <b>r</b>(t) = (x, y, z) are in nanometres; the lag &tau; is a multiple of the frame interval &Delta;t.</p><p><b>Per bead</b> (time-averaged over all frame pairs separated by &tau;):</p><p style='margin-left:14px;'>MSD(&tau;) = &lang; |&thinsp;<b>r</b>(t+&tau;) &minus; <b>r</b>(t)|&sup2; &rang;<sub>t</sub><br>&nbsp;&nbsp;&nbsp;&nbsp;= mean<sub>t</sub> [ (x(t+&tau;)&minus;x(t))&sup2; + (y(t+&tau;)&minus;y(t))&sup2; + (z(t+&tau;)&minus;z(t))&sup2; ]</p><p>For a track of N frames, &tau; runs 1&hellip;N&minus;1; each MSD(&tau;) averages the N&minus;&tau; available pairs. Units: nm&sup2;; lag time on the x-axis is &tau;&middot;&Delta;t seconds.</p><hr><h4>Anomalous diffusion fit</h4><p>The app fits x/y/z together over the selected lag-frame window:</p><p style='margin-left:14px;'>MSD<sub>i</sub>(&tau;) &approx; 2D<sub>i</sub>^*&tau;^&alpha;, i &isin; {x,y,z}</p><p>In <b>Fixed</b> mode, &alpha; is held at the value shown above the plot (use 1.0 for Brownian motion in a homogeneous fluid). In <b>Auto fit</b> mode, one shared &alpha; is estimated from x/y/z. D* remains axis-specific. Localization error is currently assumed zero: &sigma;<sub>i</sub>=0. The 3D row is derived from the coupled axis fit, with D* equal to the mean of D*<sub>x</sub>, D*<sub>y</sub>, and D*<sub>z</sub>. By default the window is lag 1 through the first 25% of available lag frames. You can edit the lag-frame start/end boxes or drag across the MSD plot to choose a new fit window.</p><hr><h4>Video average (black curve)</h4><p>At each lag &tau; it is the mean of the per-bead MSD values of every bead that <i>has</i> that lag:</p><p style='margin-left:14px;'>MSD&#773;(&tau;) = (1/K<sub>&tau;</sub>) &sum;<sub>k</sub> MSD<sub>k</sub>(&tau;)</p><p>where K<sub>&tau;</sub> is the number of beads whose track is long enough to reach lag &tau;. A bead that was tracked for only part of the video therefore contributes only to the <b>small</b> lags it can reach, and drops out of the average at larger &tau;. So at large &tau; fewer beads are averaged (K<sub>&tau;</sub> decreases &ndash; stored as <code>n_tracks</code> in <code>msd_average.csv</code>), making the tail noisier and biased toward the longest-lived beads.</p><p><b>Tip:</b> to make every bead span the whole video (so the average is over a constant K), enable <i>Fill gaps</i> + <i>Extend to all frames</i> in the Tracking panel, or remove spurious short tracks.</p>"
+        html = (
+           "<h3>Mean squared displacement (MSD)</h3>"
+           "<p>Positions <b>r</b>(t) = (x, y, z) are in nanometres. Before computing MSD, "
+           "Workbench fills internal gaps by linear interpolation and holds the "
+           "endpoints to cover the full video from time zero.</p>"
+           "<p>At lag &tau;, each object averages squared displacement over all "
+           "pairs with separation &tau;:</p>"
+           "<p style='margin-left:14px;'>MSD(&tau;) = "
+           "&lang; |<b>r</b>(t+&tau;) &minus; <b>r</b>(t)|&sup2; &rang;<sub>t</sub></p>"
+           "<p>For a video of N frames, lag &ell; averages N&minus;&ell; pairs. "
+           "MSD is in nm&sup2; and &tau; = &ell;&middot;&Delta;t is in seconds.</p>"
+           "<hr><h4>Anomalous diffusion fit</h4>"
+           "<p>Workbench fits MSD<sub>i</sub>(&tau;) &approx; 2D<sub>i</sub>*&tau;^&alpha; "
+           "for each axis. <b>Fixed</b> mode holds &alpha; at the selected value; "
+           "<b>Auto fit</b> estimates one shared &alpha; across X/Y/Z. The 3D "
+           "coefficient is the mean of the three axis coefficients. The fit "
+           "assumes zero localization error.</p>"
+           "<p>The default fit uses the first 25% of available lags. Edit the "
+           "lag-frame boxes or drag on the plot to change the window.</p>"
+           "<hr><h4>Video average (black curve)</h4>"
+           "<p>At each lag, all contributing objects have equal weight.</p>"
+        )
         dlg = QtWidgets.QMessageBox(self)
         dlg.setWindowTitle("MSD formula")
         dlg.setTextFormat(QtCore.Qt.RichText)
@@ -475,7 +497,7 @@ class MSDWidget(QtWidgets.QWidget):
         mode = self.alpha_mode_combo.currentData()
         return "auto" if str(mode) == "auto" else "fixed"
 
-    def set_alpha_settings(self, mode: str, value: float):
+    def set_alpha_settings(self, mode: str, value: float, *, redraw=True):
         mode = "auto" if str(mode).lower() == "auto" else "fixed"
         index = self.alpha_mode_combo.findData(mode)
         self.alpha_mode_combo.blockSignals(True)
@@ -488,7 +510,8 @@ class MSDWidget(QtWidgets.QWidget):
         finally:
             self.alpha_mode_combo.blockSignals(False)
             self.alpha_spin.blockSignals(False)
-        self._redraw()
+        if redraw:
+            self._redraw()
 
     def set_alpha(self, value: float):
         self.set_alpha_settings(self.alpha_mode(), float(value))
@@ -501,8 +524,8 @@ class MSDWidget(QtWidgets.QWidget):
     def _reset_fit_window(self):
         self._updating_fit_spins = True
         try:
-            self.fit_start_spin.setValue(1)
-            self.fit_end_spin.setValue(max(1, int(np.ceil(self._max_lag * 0.25))))
+            self.fit_start_spin.setValue(min(self._lag_times))
+            self.fit_end_spin.setValue(self._default_fit_end())
         finally:
             self._updating_fit_spins = False
         self._redraw()
@@ -522,16 +545,11 @@ class MSDWidget(QtWidgets.QWidget):
         self._redraw()
 
     def _time_to_lag_frame(self, x_value: float) -> int:
-        if not self._msd_dict:
-            return 1
-        first_df = next(iter(self._msd_dict.values()))
-        if first_df is None or first_df.empty:
-            return 1
-        times = first_df.reset_index(drop=True)["time"].to_numpy(dtype=float)
-        if times.size == 0:
-            return 1
-        idx = int(np.argmin(np.abs(times - float(x_value))))
-        return max(1, min(idx + 1, self._max_lag))
+        return min(self._lag_times, key=lambda lag: abs(self._lag_times[lag] - x_value))
+
+    def _default_fit_end(self) -> int:
+        lags = sorted(self._lag_times)
+        return lags[int(np.ceil(len(lags) * 0.25)) - 1]
 
     def _on_fit_drag_press(self, event):
         if event.inaxes is None or event.xdata is None or event.button != 1:
@@ -630,36 +648,22 @@ class MSDWidget(QtWidgets.QWidget):
             "simple_r2": float(r2),
         }
 
-    @staticmethod
-    def _component_msd(values: np.ndarray, times: np.ndarray) -> pd.DataFrame:
-        vals = np.asarray(values, dtype=float)
-        times = np.asarray(times, dtype=float)
-        n = len(vals)
-        rows = []
-        if n < 2:
-            return pd.DataFrame(columns=["time", "tau", "MSD"])
-        dt = float(np.median(np.diff(times))) if len(times) > 1 else 1.0
-        if not np.isfinite(dt) or dt <= 0:
-            dt = 1.0
-        for lag in range(1, n):
-            disp = vals[lag:] - vals[:-lag]
-            rows.append(
-                {"time": lag * dt, "tau": lag * dt, "MSD": float(np.mean(disp**2))}
-            )
-        return pd.DataFrame(rows)
-
     def _axis_msd_for_bead(self, bead_id: int, axis: str) -> Optional[pd.DataFrame]:
         if self._tracks is None or self._tracks.empty:
             return None
         tr = self._tracks[self._tracks["id"] == int(bead_id)].sort_values("frame")
+        if "registration_valid" in tr.columns:
+            tr = tr[tr["registration_valid"].fillna(False).astype(bool)]
         if tr.empty or axis not in tr.columns:
             return None
-        if bead_id in self._msd_dict and (not self._msd_dict[bead_id].empty):
-            dt = float(self._msd_dict[bead_id]["time"].iloc[0])
-        else:
-            dt = 1.0
-        times = tr["frame"].to_numpy(dtype=float) * dt
-        return self._component_msd(tr[axis].to_numpy(dtype=float), times)
+        curve = self._msd_dict.get(bead_id)
+        if curve is None or curve.empty:
+            return None
+        first = curve.iloc[0]
+        dt = float(first["time"]) / int(first["lag_frames"])
+        return msd_curve(
+            tr["frame"].to_numpy(dtype=int), tr[[axis]].to_numpy(dtype=float), dt
+        )
 
     @staticmethod
     def _select_msd_window(
@@ -667,11 +671,7 @@ class MSDWidget(QtWidgets.QWidget):
     ) -> pd.DataFrame:
         if df is None or df.empty:
             return pd.DataFrame(columns=["time", "MSD", "lag_frame"])
-        tmp = df.reset_index(drop=True).copy()
-        tmp["lag_frame"] = np.arange(1, len(tmp) + 1, dtype=int)
-        sel = tmp[
-            (tmp["lag_frame"] >= int(start_lag)) & (tmp["lag_frame"] <= int(end_lag))
-        ]
+        sel = df[df["lag_frames"].between(start_lag, end_lag)]
         sel = sel[np.isfinite(sel["time"]) & np.isfinite(sel["MSD"])]
         sel = sel[(sel["time"] > 0) & (sel["MSD"] > 0)]
         return sel
@@ -832,23 +832,27 @@ class MSDWidget(QtWidgets.QWidget):
         self._selected = selected
         if tracks is not None:
             self._tracks = tracks
-        max_lag = max([len(df) for df in self._msd_dict.values()] + [1])
-        self._max_lag = max(1, int(max_lag))
+        self._lag_times = {
+            int(lag): float(time)
+            for df in self._msd_dict.values()
+            for lag, time in zip(df["lag_frames"], df["time"])
+        } or {1: 0.0}
+        min_lag, max_lag = min(self._lag_times), max(self._lag_times)
         self._updating_fit_spins = True
         try:
-            self.fit_start_spin.setRange(1, self._max_lag)
-            self.fit_end_spin.setRange(1, self._max_lag)
+            self.fit_start_spin.setRange(min_lag, max_lag)
+            self.fit_end_spin.setRange(min_lag, max_lag)
             if not preserve_fit_window:
-                self.fit_start_spin.setValue(1)
-                self.fit_end_spin.setValue(max(1, int(np.ceil(self._max_lag * 0.25))))
+                self.fit_start_spin.setValue(min_lag)
+                self.fit_end_spin.setValue(self._default_fit_end())
             else:
                 self.fit_start_spin.setValue(
-                    min(self.fit_start_spin.value(), self._max_lag)
+                    min(self.fit_start_spin.value(), max_lag)
                 )
                 self.fit_end_spin.setValue(
                     min(
                         max(self.fit_end_spin.value(), self.fit_start_spin.value()),
-                        self._max_lag,
+                        max_lag,
                     )
                 )
         finally:
@@ -1010,31 +1014,14 @@ class EnsembleMSDWidget(QtWidgets.QWidget):
         if clean.empty:
             return pd.DataFrame(columns=["lag_frame", "tau_s", "MSD", "n_pairs"])
         clean["frame"] = np.rint(clean["frame"].to_numpy(dtype=float)).astype(int)
-        series = clean.groupby("frame")[axis].mean().sort_index()
-        if len(series) < 2:
-            return pd.DataFrame(columns=["lag_frame", "tau_s", "MSD", "n_pairs"])
-        positions = {int(frame): float(value) for (frame, value) in series.items()}
-        frames = sorted(positions.keys())
-        max_lag = int(frames[-1] - frames[0])
-        rows = []
-        for lag in range(1, max_lag + 1):
-            displacements = [
-                positions[frame + lag] - positions[frame]
-                for frame in frames
-                if frame + lag in positions
-            ]
-            if not displacements:
-                continue
-            values = np.asarray(displacements, dtype=float)
-            rows.append(
-                {
-                    "lag_frame": int(lag),
-                    "tau_s": round(float(lag) * float(frame_interval_s), 12),
-                    "MSD": float(np.mean(values**2)),
-                    "n_pairs": int(len(values)),
-                }
-            )
-        return pd.DataFrame(rows)
+        series = clean.groupby("frame", as_index=False)[axis].mean()
+        curve = msd_curve(
+            series["frame"].to_numpy(dtype=int),
+            series[[axis]].to_numpy(dtype=float),
+            frame_interval_s,
+        ).rename(columns={"lag_frames": "lag_frame", "time": "tau_s"})
+        curve["tau_s"] = curve["tau_s"].map(lambda time: round(time, 12))
+        return curve[["lag_frame", "tau_s", "MSD", "n_pairs"]]
 
     @staticmethod
     def _average_curve(records: pd.DataFrame) -> pd.DataFrame:
@@ -1367,11 +1354,12 @@ class Traj3DWidget(QtWidgets.QWidget):
             )
         )
 
-    def set_fov(self, width_px, height_px, px_nm):
+    def set_fov(self, width_px, height_px, px_nm, *, redraw=True):
         """Set the full field-of-view extent (video size) in nm."""
         self._fov_xlim = (0.0, float(width_px) * float(px_nm))
         self._fov_ylim = (0.0, float(height_px) * float(px_nm))
-        self._redraw()
+        if redraw:
+            self._redraw()
 
     def set_xy_limits(self, xlim_nm, ylim_nm):
         """Sync the x/y view to the video overlay (nm). ``None`` -> full FOV."""

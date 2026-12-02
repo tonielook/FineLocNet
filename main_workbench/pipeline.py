@@ -10,10 +10,14 @@ import pandas as pd
 from . import _analysis
 from .inference import run_inference
 from .registration import (
+    average_relative_msd,
+    calculate_relative_tracks,
+    relative_msd_per_track,
     save_relative_analysis,
     save_relative_from_existing_cell_motion,
 )
-from .roi import CUTOFF_REL, ROI_SIZE, Roi, plan_rois_for_stack
+from .roi import CUTOFF_REL, ROI_DETECTION_METHOD, ROI_SIZE, Roi, plan_rois_for_stack
+from .tracking import fill_track_gaps
 from ._registration_options import (
     get_default_registration_options as get_default_registration_options,
     get_registration_options,
@@ -24,21 +28,35 @@ from ._registration_options import (
 load_msd = _analysis.load_msd
 
 
-def load_relative_msd(result):
-    from .registration import average_relative_msd, relative_msd_per_track
-
+def relative_tracks_for_msd(result, absolute_tracks):
     tracks = result.load_relative_tracks()
+    if tracks is None or tracks.empty or absolute_tracks is None or absolute_tracks.empty:
+        return tracks
+    n_frames = result.n_frames
+    if len(tracks) == absolute_tracks["id"].nunique() * n_frames:
+        return tracks
+    prepared = fill_track_gaps(absolute_tracks, n_frames)
+    motion = result.load_cell_motion()
+    if motion is not None and {"cell_dx_nm", "cell_dy_nm"}.issubset(motion.columns):
+        return calculate_relative_tracks(prepared, motion, allow_partial=True)
+
+    # Older exports can contain coordinates and QC flags but no usable transforms.
+    frames = prepared[["id", "frame"]].merge(
+        tracks, on=["id", "frame"], how="left", validate="one_to_one", indicator=True
+    )
+    missing = frames.pop("_merge").eq("left_only")
+    if "registration_missing" in frames:
+        missing |= frames["registration_missing"].eq(True)
+    frames["registration_missing"] = missing
+    frames["registration_valid"] = ~missing & (
+        frames["registration_valid"].eq(True) if "registration_valid" in frames else True
+    )
+    return frames
+
+
+def load_relative_msd(result, tracks):
     if tracks is None or tracks.empty:
         return {}, pd.DataFrame()
-    paths = sorted(result.relative_msd_dir.glob("relative_msd_track_*.csv"))
-    if paths:
-        curves = {int(path.stem.split("_")[-1]): pd.read_csv(path) for path in paths}
-        average = (
-            pd.read_csv(result.relative_avg_msd_path)
-            if result.relative_avg_msd_path.is_file()
-            else average_relative_msd(curves)
-        )
-        return curves, average
     interval = float(result.load_meta()["frame_interval_s"])
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError("Relative MSD requires a positive saved frame interval.")
@@ -56,8 +74,9 @@ def _validate_acquisition(acquisition):
         )
 
 
-def detect_rois(result, cutoff=CUTOFF_REL):
-    stack = result.read_stack()
+def detect_rois(result, cutoff: float = CUTOFF_REL, *, stack: np.ndarray | None = None):
+    if stack is None:
+        stack = result.read_stack()
     if stack.ndim != 3 or stack.shape[0] == 0 or min(stack.shape[1:]) < ROI_SIZE:
         raise ValueError(f"GPP frames must be at least {ROI_SIZE} x {ROI_SIZE} pixels.")
     rois, beads, mip = plan_rois_for_stack(stack, cutoff_rel=cutoff)
@@ -76,6 +95,7 @@ def detect_rois(result, cutoff=CUTOFF_REL):
             "n_rois": len(rois),
             "n_beads_detected": len(beads),
             "roi_cutoff_rel": float(cutoff),
+            "roi_detection_method": ROI_DETECTION_METHOD,
         }
     )
     result.save_meta(metadata)
@@ -188,12 +208,10 @@ def reregister_video(result, acquisition, progress=print):
     )
 
 
-def save_cleaned_tracks(
-    result, tracks, acquisition, gap_fill=False, extend_full=False, progress=print
-):
+def save_cleaned_tracks(result, tracks, acquisition, fill_tracks=False, progress=print):
     _validate_acquisition(acquisition)
     output = _analysis.save_cleaned_tracks(
-        result, tracks, acquisition, gap_fill=gap_fill, extend_full=extend_full
+        result, tracks, acquisition, fill_tracks=fill_tracks
     )
     if output[0].empty:
         _clear_relative(result)
